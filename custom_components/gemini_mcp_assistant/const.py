@@ -28,6 +28,17 @@ CONF_REDIRECT_URI = "redirect_uri"
 # config entry, never in agent logic.
 DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
 
+# Offered in the model dropdown when the live list can't be fetched (first
+# setup, before an API key is known, or the models API failing). The dropdown
+# also accepts any typed model name, so this list only needs the common ones.
+FALLBACK_GEMINI_MODELS = [
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-pro-preview",
+    "gemini-3-flash-preview",
+]
+
 DEFAULT_MAX_TOOL_ITERATIONS = 6
 
 # "default" sends no thinking config, leaving it to the model (dynamic

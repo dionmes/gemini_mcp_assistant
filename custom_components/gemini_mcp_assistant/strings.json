@@ -12,7 +12,8 @@
           "thinking_level": "Thinking level"
         },
         "data_description": {
-          "mcp_url": "For example https://home.example.com/api/mcp"
+          "mcp_url": "For example https://home.example.com/api/mcp",
+          "gemini_model": "Pick a model from the list, or type any Gemini model name. The list shows the models your API key can use once the key has been checked."
         }
       },
       "reauth_confirm": {
@@ -27,6 +28,9 @@
           "gemini_model": "Gemini model",
           "max_tool_iterations": "Max tool-call round trips per turn",
           "thinking_level": "Thinking level"
+        },
+        "data_description": {
+          "gemini_model": "Pick a model your API key can use, or type any Gemini model name."
         }
       }
     },

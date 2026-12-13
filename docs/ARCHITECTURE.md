@@ -69,7 +69,7 @@ The AI Task path is the same from step 2. Before calling the agent, `ai_task.py`
 ## Setup flow (config flow)
 
 ```
- user step: API key, model, MCP URL, tuning
+ user step: API key, model (dropdown), MCP URL, tuning
         │
         ▼
  oauth.async_auth_challenge(url)  ── unauthenticated MCP "initialize" POST
