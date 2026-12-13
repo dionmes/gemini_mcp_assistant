@@ -9,9 +9,11 @@ sign-in with the same client when the session expires.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 import logging
 from typing import Any
 
+from google import genai
 import voluptuous as vol
 
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlowResult
@@ -19,7 +21,12 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
     AbstractOAuth2FlowHandler,
     async_get_redirect_uri,
 )
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -46,6 +53,7 @@ from .const import (
     DEFAULT_MAX_TOOL_ITERATIONS,
     DEFAULT_THINKING_LEVEL,
     DOMAIN,
+    FALLBACK_GEMINI_MODELS,
     THINKING_LEVELS,
 )
 
@@ -53,29 +61,103 @@ _LOGGER = logging.getLogger(__name__)
 
 TITLE = "Gemini MCP Assistant"
 
-GEMINI_FIELDS = {
-    vol.Required(CONF_GEMINI_API_KEY): TextSelector(
-        TextSelectorConfig(type=TextSelectorType.PASSWORD)
-    ),
-    vol.Optional(CONF_GEMINI_MODEL, default=DEFAULT_GEMINI_MODEL): str,
-}
+MODELS_TIMEOUT_MS = 10_000
+
+# Models that answer generateContent but can't hold a tool-using conversation.
+_UNSUITABLE_MODEL_MARKERS = (
+    "tts",
+    "image",
+    "vision",
+    "embedding",
+    "live",
+    "audio",
+    "robotics",
+    "computer-use",
+)
+
 TUNING_FIELDS = {
     vol.Optional(CONF_MAX_TOOL_ITERATIONS, default=DEFAULT_MAX_TOOL_ITERATIONS): int,
     vol.Optional(CONF_THINKING_LEVEL, default=DEFAULT_THINKING_LEVEL): vol.In(
         THINKING_LEVELS
     ),
 }
-STEP_USER_SCHEMA = vol.Schema(
-    {
-        **GEMINI_FIELDS,
-        vol.Required(CONF_MCP_URL): TextSelector(
-            TextSelectorConfig(type=TextSelectorType.URL)
+
+
+def _gemini_fields(models: list[SelectOptionDict]) -> dict:
+    """API key and a model dropdown that also takes a typed model name."""
+    return {
+        vol.Required(CONF_GEMINI_API_KEY): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
         ),
-        **TUNING_FIELDS,
+        vol.Optional(CONF_GEMINI_MODEL, default=DEFAULT_GEMINI_MODEL): SelectSelector(
+            SelectSelectorConfig(
+                options=models,
+                mode=SelectSelectorMode.DROPDOWN,
+                custom_value=True,
+                sort=False,
+            )
+        ),
     }
-)
-# Changing the MCP server means a new sign-in, so reconfigure leaves it alone.
-STEP_RECONFIGURE_SCHEMA = vol.Schema({**GEMINI_FIELDS, **TUNING_FIELDS})
+
+
+def _user_schema(models: list[SelectOptionDict]) -> vol.Schema:
+    return vol.Schema(
+        {
+            **_gemini_fields(models),
+            vol.Required(CONF_MCP_URL): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.URL)
+            ),
+            **TUNING_FIELDS,
+        }
+    )
+
+
+def _reconfigure_schema(models: list[SelectOptionDict]) -> vol.Schema:
+    # Changing the MCP server means a new sign-in, so reconfigure leaves it alone.
+    return vol.Schema({**_gemini_fields(models), **TUNING_FIELDS})
+
+
+async def async_list_models(hass: HomeAssistant, api_key: str) -> list[SelectOptionDict]:
+    """Ask Gemini which chat models this API key can use, newest first."""
+    # genai.Client() loads SSL certificates from disk; keep that off the loop.
+    client = await hass.async_add_executor_job(partial(genai.Client, api_key=api_key))
+    try:
+        pager = await client.aio.models.list(
+            config={"http_options": {"timeout": MODELS_TIMEOUT_MS}, "query_base": True}
+        )
+        api_models = [model async for model in pager]
+    finally:
+        if (aclose := getattr(client.aio, "aclose", None)) is not None:
+            await aclose()
+
+    models: dict[str, SelectOptionDict] = {}
+    for api_model in api_models:
+        name = (api_model.name or "").removeprefix("models/")
+        if (
+            not name.startswith("gemini-")
+            or any(marker in name for marker in _UNSUITABLE_MODEL_MARKERS)
+            or "generateContent" not in (api_model.supported_actions or [])
+        ):
+            continue
+        label = name
+        if api_model.display_name and api_model.display_name != name:
+            label = f"{api_model.display_name} ({name})"
+        models[name] = SelectOptionDict(value=name, label=label)
+    return [models[name] for name in sorted(models, reverse=True)]
+
+
+def _with_current(
+    models: list[SelectOptionDict], current: str | None
+) -> list[SelectOptionDict]:
+    """Make sure the model in use is in the list, even if Gemini no longer lists it."""
+    if current and all(option["value"] != current for option in models):
+        return [SelectOptionDict(value=current, label=current), *models]
+    return models
+
+
+FALLBACK_MODEL_OPTIONS = [
+    SelectOptionDict(value=name, label=name) for name in FALLBACK_GEMINI_MODELS
+]
 
 # Entry data describing the sign-in; dropped when the server needs none.
 SIGN_IN_KEYS = (
@@ -110,6 +192,22 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         """Initialize the flow."""
         super().__init__()
         self._data: dict[str, Any] = {}
+        self._models: dict[str, list[SelectOptionDict]] = {}
+
+    async def _async_model_options(
+        self, api_key: str | None, current: str | None
+    ) -> list[SelectOptionDict]:
+        """The live model list for this API key, or the fallback list."""
+        models = FALLBACK_MODEL_OPTIONS
+        if api_key:
+            if api_key not in self._models:
+                try:
+                    self._models[api_key] = await async_list_models(self.hass, api_key)
+                except Exception as err:  # noqa: BLE001 - any failure: use the fallback
+                    _LOGGER.debug("Could not list Gemini models: %s", err)
+                    self._models[api_key] = []
+            models = self._models[api_key] or FALLBACK_MODEL_OPTIONS
+        return _with_current(models, current)
 
     @property
     def logger(self) -> logging.Logger:
@@ -144,10 +242,16 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             else:
                 return self.async_create_entry(title=TITLE, data=self._data)
 
+        # Before the first submit there is no API key yet, so the dropdown
+        # shows the fallback list; after an error it lists the key's models.
+        user_input = user_input or {}
+        models = await self._async_model_options(
+            user_input.get(CONF_GEMINI_API_KEY), user_input.get(CONF_GEMINI_MODEL)
+        )
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(
-                STEP_USER_SCHEMA, user_input or {}
+                _user_schema(models), user_input
             ),
             errors=errors,
         )
@@ -262,10 +366,14 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         if user_input is not None:
             return self.async_update_reload_and_abort(entry, data_updates=user_input)
 
+        models = await self._async_model_options(
+            entry.data.get(CONF_GEMINI_API_KEY),
+            entry.data.get(CONF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL),
+        )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
-                STEP_RECONFIGURE_SCHEMA, entry.data
+                _reconfigure_schema(models), entry.data
             ),
             description_placeholders={"mcp_url": entry.data[CONF_MCP_URL]},
         )

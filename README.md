@@ -62,7 +62,7 @@ Go to **Settings > Devices & services > Add integration > Gemini MCP Assistant**
 | Field | Required | Default | Notes |
 |---|---|---|---|
 | Gemini API key | yes | | From Google AI Studio. Stored in the config entry. |
-| Gemini model | no | `gemini-2.5-pro` | Any Gemini model ID, for example `gemini-2.5-flash` or a Gemini 3 model. |
+| Gemini model | no | `gemini-2.5-pro` | Dropdown. On reconfigure (or after a failed first submit) it lists the chat models your API key can use, from the Gemini models API; on first setup it shows a short built-in list. You can also type any Gemini model ID. |
 | MCP server URL | yes | | Streamable-HTTP endpoint, for example `https://home.example.com/api/mcp`. |
 | Max tool-call round trips per turn | no | `6` | Caps the number of Gemini requests per turn (the SDK's `maximum_remote_calls`). |
 | Thinking level | no | `default` | `default` sends no thinking config and leaves it to the model. |
