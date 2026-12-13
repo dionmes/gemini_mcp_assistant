@@ -38,10 +38,11 @@ All integration files are in `custom_components/gemini_mcp_assistant/`.
 
 | File | Role |
 |---|---|
-| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.5.1`, code owner `@dionmes`. |
+| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.6.0`, code owner `@dionmes`. |
 | `const.py` | Config keys, defaults (`gemini-2.5-pro`, 6 tool iterations, `default` thinking), thinking levels and their 2.x token budgets, the default system prompt. |
-| `__init__.py` | Entry setup and unload. Builds the token provider (if signed in), builds one `GeminiMcpAgent` in the executor, stores it in `hass.data[DOMAIN][entry_id]`, and forwards to the `conversation` and `ai_task` platforms. |
-| `agent.py` | `GeminiMcpAgent`, the shared core. Also `GeminiSafeClientSession` (schema cleanup), `gemini_safe_schema`, thinking config mapping, chat log conversion, debug turn stats, and an SDK performance patch. |
+| `__init__.py` | Entry setup and unload. Builds the token provider (if signed in), builds one `GeminiMcpAgent` (with the entity overview as its context provider) in the executor, stores it in `hass.data[DOMAIN][entry_id]`, and forwards to the `conversation` and `ai_task` platforms. |
+| `context.py` | `async_entity_overview`: one line per entity exposed to Assist (`entity_id | name | area | state`), appended to the system instruction each turn. |
+| `agent.py` | `GeminiMcpAgent`, the shared core. Also `GeminiSafeClientSession` (schema cleanup), `gemini_safe_schema`, thinking config mapping, chat log conversion, turn stats (WARNING when a turn takes 8 s or more, with per-tool timings), the Gemini HTTP options (60 s timeout, one retry), and an SDK performance patch. |
 | `conversation.py` | `GeminiConversationEntity`: a `ConversationEntity` with the `CONTROL` feature, all languages. Calls the agent and wraps the reply (or the error) in an `IntentResponse`. |
 | `ai_task.py` | `GeminiAITaskEntity`: an `AITaskEntity` with `GENERATE_DATA`. Converts the task's optional `structure` to JSON Schema (`structure_to_json_schema`), passes it with the instructions to the agent, and parses the JSON reply. |
 | `config_flow.py` | `GeminiMcpAssistantConfigFlow`, built on Home Assistant's `AbstractOAuth2FlowHandler`. Steps: `user`, `auth` (OAuth external step), `reauth_confirm`, `reconfigure`. |

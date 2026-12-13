@@ -27,6 +27,7 @@ from .const import (
     DEFAULT_THINKING_LEVEL,
     DOMAIN,
 )
+from .context import async_entity_overview
 from .oauth import McpOAuth2Implementation
 
 PLATFORMS = ["conversation", "ai_task"]
@@ -70,6 +71,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             mcp_url=entry.data[CONF_MCP_URL],
             token_provider=token_provider,
             on_unauthorized=partial(entry.async_start_reauth, hass),
+            context_provider=partial(async_entity_overview, hass),
             max_tool_iterations=entry.data.get(
                 CONF_MAX_TOOL_ITERATIONS, DEFAULT_MAX_TOOL_ITERATIONS
             ),
