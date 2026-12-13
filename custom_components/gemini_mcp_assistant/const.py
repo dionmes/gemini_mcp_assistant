@@ -1,0 +1,51 @@
+"""Constants for the Gemini MCP Assistant integration."""
+
+DOMAIN = "gemini_mcp_assistant"
+
+CONF_GEMINI_API_KEY = "gemini_api_key"
+CONF_GEMINI_MODEL = "gemini_model"
+CONF_MCP_URL = "mcp_url"
+CONF_MAX_TOOL_ITERATIONS = "max_tool_iterations"
+CONF_THINKING_LEVEL = "thinking_level"
+
+# MCP sign-in (OAuth), written by the config flow from the server's discovery
+# metadata and its dynamic client registration. "auth_implementation" and
+# "token" are the keys Home Assistant's OAuth2 helpers use themselves.
+CONF_AUTH_IMPLEMENTATION = "auth_implementation"
+CONF_TOKEN = "token"
+CONF_AUTHORIZE_URL = "authorize_url"
+CONF_TOKEN_URL = "token_url"
+CONF_RESOURCE = "resource"
+CONF_SCOPE = "scope"
+CONF_CLIENT_ID = "client_id"
+CONF_CLIENT_SECRET = "client_secret"
+CONF_TOKEN_AUTH_METHOD = "token_endpoint_auth_method"
+CONF_REDIRECT_URI = "redirect_uri"
+
+# Keep this a plain config string, not a hardcoded literal used elsewhere --
+# Gemini's Pro-tier naming is still moving (3.5 Pro wasn't GA as of Aug 2026),
+# so whichever string is current should only need to change here / in the
+# config entry, never in agent logic.
+DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+
+DEFAULT_MAX_TOOL_ITERATIONS = 6
+
+# "default" sends no thinking config, leaving it to the model (dynamic
+# thinking on 2.5, "high" on Gemini 3). The rest map to `thinking_level` on
+# Gemini 3+ and to the budgets below on 2.x models, which only take a budget.
+THINKING_LEVEL_DEFAULT = "default"
+THINKING_LEVELS = [THINKING_LEVEL_DEFAULT, "minimal", "low", "medium", "high"]
+DEFAULT_THINKING_LEVEL = THINKING_LEVEL_DEFAULT
+
+# 128 is the lowest budget 2.5 Pro accepts; 24576 is the highest 2.5 Flash does.
+THINKING_LEVEL_TO_BUDGET = {
+    "minimal": 128,
+    "low": 1024,
+    "medium": 8192,
+    "high": 24576,
+}
+
+DEFAULT_CONVERSATION_PROMPT = (
+    "You are a Home Assistant voice assistant. Use the available tools to "
+    "look up state and control devices. Keep answers short and conversational."
+)

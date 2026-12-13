@@ -1,0 +1,18 @@
+{
+  "domain": "gemini_mcp_assistant",
+  "name": "Gemini MCP Assistant",
+  "codeowners": [
+    "@dionmes"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/dionmes/gemini_mcp_assistant",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "requirements": [
+    "google-genai>=1.51.0",
+    "mcp>=2.3.0",
+    "httpx2>=2.10.0"
+  ],
+  "version": "0.5.0"
+}

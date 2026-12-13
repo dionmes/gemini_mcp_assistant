@@ -1,0 +1,55 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Gemini MCP Assistant",
+        "description": "Enter your Gemini settings and the MCP server address. If the MCP server requires signing in, a sign-in window opens next: sign in and choose what the assistant may access.",
+        "data": {
+          "gemini_api_key": "Gemini API key",
+          "gemini_model": "Gemini model",
+          "mcp_url": "MCP server URL",
+          "max_tool_iterations": "Max tool-call round trips per turn",
+          "thinking_level": "Thinking level"
+        },
+        "data_description": {
+          "mcp_url": "For example https://home.example.com/api/mcp"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to the MCP server again",
+        "description": "The sign-in to the MCP server has expired or was revoked. Continue to sign in again; a sign-in window opens."
+      },
+      "reconfigure": {
+        "title": "Reconfigure Gemini MCP Assistant",
+        "description": "MCP server: {mcp_url}. To use a different MCP server, remove this entry and add the integration again.",
+        "data": {
+          "gemini_api_key": "Gemini API key",
+          "gemini_model": "Gemini model",
+          "max_tool_iterations": "Max tool-call round trips per turn",
+          "thinking_level": "Thinking level"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach the MCP server or its sign-in server. Check the URL.",
+      "invalid_auth": "The MCP server refused the connection.",
+      "discovery_failed": "The MCP server requires signing in but does not say where (no OAuth metadata found).",
+      "registration_unsupported": "The MCP server's sign-in server does not allow apps to register themselves (dynamic client registration), which this integration needs.",
+      "registration_failed": "The MCP server's sign-in server refused to register this integration. See the Home Assistant log for its answer.",
+      "unknown": "Unexpected error. See the Home Assistant log."
+    },
+    "abort": {
+      "cannot_connect": "Could not reach the MCP server or its sign-in server.",
+      "invalid_auth": "Signed in, but the MCP server did not accept the sign-in.",
+      "discovery_failed": "The MCP server requires signing in but does not say where (no OAuth metadata found).",
+      "registration_unsupported": "The MCP server's sign-in server does not allow apps to register themselves (dynamic client registration).",
+      "registration_failed": "The MCP server's sign-in server refused to register this integration. See the Home Assistant log.",
+      "unknown": "Unexpected error. See the Home Assistant log.",
+      "reauth_successful": "Signed in to the MCP server again.",
+      "reconfigure_successful": "Reconfiguration was successful"
+    },
+    "create_entry": {
+      "default": "Signed in and connected to the MCP server."
+    }
+  }
+}
