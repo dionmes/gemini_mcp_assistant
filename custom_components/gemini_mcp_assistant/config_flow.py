@@ -23,6 +23,9 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -54,6 +57,8 @@ from .const import (
     DEFAULT_THINKING_LEVEL,
     DOMAIN,
     FALLBACK_GEMINI_MODELS,
+    MAX_STEPS_MAX,
+    MAX_STEPS_MIN,
     THINKING_LEVELS,
 )
 
@@ -76,7 +81,15 @@ _UNSUITABLE_MODEL_MARKERS = (
 )
 
 TUNING_FIELDS = {
-    vol.Optional(CONF_MAX_TOOL_ITERATIONS, default=DEFAULT_MAX_TOOL_ITERATIONS): int,
+    # The agent's step limit (Gemini requests per turn).
+    vol.Optional(CONF_MAX_TOOL_ITERATIONS, default=DEFAULT_MAX_TOOL_ITERATIONS): vol.All(
+        NumberSelector(
+            NumberSelectorConfig(
+                min=MAX_STEPS_MIN, max=MAX_STEPS_MAX, step=1, mode=NumberSelectorMode.BOX
+            )
+        ),
+        vol.Coerce(int),
+    ),
     vol.Optional(CONF_THINKING_LEVEL, default=DEFAULT_THINKING_LEVEL): vol.In(
         THINKING_LEVELS
     ),
@@ -187,6 +200,8 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
 
     DOMAIN = DOMAIN
     VERSION = 1
+    # 1.2: max_tool_iterations is the agent's step limit, 2-50 (see __init__.py).
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize the flow."""

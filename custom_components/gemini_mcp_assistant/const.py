@@ -39,7 +39,12 @@ FALLBACK_GEMINI_MODELS = [
     "gemini-3-flash-preview",
 ]
 
-DEFAULT_MAX_TOOL_ITERATIONS = 6
+# The agent's step limit: how many Gemini requests one turn may use. Each step
+# can call tools; the last allowed step must answer, so 2 allows one round of
+# tool calls. Stored under the original "max_tool_iterations" key.
+DEFAULT_MAX_TOOL_ITERATIONS = 10
+MAX_STEPS_MIN = 2
+MAX_STEPS_MAX = 50
 
 # "default" sends no thinking config, leaving it to the model (dynamic
 # thinking on 2.5, "high" on Gemini 3). The rest map to `thinking_level` on

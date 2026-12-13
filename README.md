@@ -8,7 +8,7 @@ A Home Assistant custom integration that uses **Google Gemini** as the language 
 It does not use Home Assistant's built-in LLM API (`llm_api`) for tools. Every tool the model sees comes from the MCP server you point it at. Usually that is Home Assistant's own **MCP Server** integration, so the set of exposed entities is still controlled in Home Assistant, but the tools reach Gemini over MCP.
 
 - Domain: `gemini_mcp_assistant`
-- Version: `0.6.0`
+- Version: `0.8.0`
 - Requirements: `google-genai>=1.51.0`, `mcp>=2.3.0`, `httpx2>=2.10.0`
 - Integration type: `service`, IoT class `cloud_polling`
 
@@ -16,16 +16,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is put togethe
 
 ## Features
 
-- **Gemini with automatic function calling.** The live MCP session is passed straight to the `google-genai` SDK as a tool. The SDK lists the server's tools and calls them itself, so there is no hand-written agent loop.
+- **Its own agent loop.** The MCP server's tools are declared to Gemini as functions. Each step is one Gemini request: when the model asks for tools, the integration calls them on the MCP session (several at once when the model asks for several), sends the results back, and repeats until the model answers.
+- **Streams the reply as it happens.** Text, tool calls and tool results go into Home Assistant's chat log as they arrive (the same `ChatLog` streaming the built-in Google Gemini integration uses), so Assist shows progress during a turn and a voice pipeline can start speaking before the turn is done.
 - **Any streamable-HTTP MCP server.** Works with or without authentication.
 - **OAuth sign-in done for you.** When the MCP server answers `401`, the setup flow follows the MCP authorization spec: protected resource metadata (RFC 9728), authorization server discovery (RFC 8414 / OpenID Connect), dynamic client registration (RFC 7591), and authorization code + PKCE. Tokens are refreshed automatically and Home Assistant asks you to sign in again if they are revoked.
 - **Thinking level control.** `default`, `minimal`, `low`, `medium`, `high`. Mapped to `thinking_level` on Gemini 3+ and to a token `thinking_budget` on Gemini 2.x. If a model rejects a level, the integration steps up to the next one and remembers it.
-- **Tool-call cap with a graceful finish.** When the cap is reached with tool calls still pending, the model is asked once more, with tools turned off, to answer from what it already has.
+- **Configurable step limit (2-50).** When a turn reaches the last allowed step, that step runs with tools turned off and the model is told to answer with what it already has. If it still gives no text, the assistant says it could not finish within the limit.
 - **Structured output for AI Tasks.** When a task provides a `structure`, it is converted to JSON Schema and sent to Gemini as `response_json_schema`. The reply is parsed, so the task result is a real object.
 - **Entity overview in every turn.** The entities exposed to Assist (Settings > Voice assistants > Expose) are listed with their area and current state in Gemini's instructions, so a command can be acted on in the first request and simple state questions need no tool call. What the model may actually do is still decided by the MCP server.
 - **Bounded Gemini requests.** Each Gemini request times out after 60 seconds and is retried once on 408/429/5xx and connection errors.
-- **Slow-turn logging.** A turn taking 8 seconds or more logs a warning showing where the time went (MCP connect, each tool call, Gemini); faster turns log the same at debug level.
-- **Conversation history.** Each reply is written back to Home Assistant's chat log, so follow-up questions in the same conversation see earlier answers.
+- **Step and slow-turn logging.** Each step logs its Gemini time, time to first text, tokens and tool calls at debug level. A turn taking 8 seconds or more logs a warning showing where the time went (MCP connect, each tool call, Gemini, number of steps); faster turns log the same at debug level. A tool call that takes over 60 seconds is given up and the model gets an error result for it.
+- **Conversation history.** Each reply, with its tool calls and results, is written to Home Assistant's chat log, so follow-up questions in the same conversation see earlier answers.
 
 ## Installation
 
@@ -42,6 +43,7 @@ Copy that folder into your Home Assistant config directory, so you end up with:
 ├── ai_task.py
 ├── config_flow.py
 ├── const.py
+├── context.py
 ├── conversation.py
 ├── manifest.json
 ├── oauth.py
@@ -64,7 +66,7 @@ Go to **Settings > Devices & services > Add integration > Gemini MCP Assistant**
 | Gemini API key | yes | | From Google AI Studio. Stored in the config entry. |
 | Gemini model | no | `gemini-2.5-pro` | Dropdown. On reconfigure (or after a failed first submit) it lists the chat models your API key can use, from the Gemini models API; on first setup it shows a short built-in list. You can also type any Gemini model ID. |
 | MCP server URL | yes | | Streamable-HTTP endpoint, for example `https://home.example.com/api/mcp`. |
-| Max tool-call round trips per turn | no | `6` | Caps the number of Gemini requests per turn (the SDK's `maximum_remote_calls`). |
+| Step limit per reply | no | `10` | 2 to 50. How many Gemini requests one reply may use. Each step can call tools; the last allowed step has to answer, so 2 allows one round of tool calls. Entries from before 0.8.0 keep their value, moved into the 2-50 range. |
 | Thinking level | no | `default` | `default` sends no thinking config and leaves it to the model. |
 
 What happens when you submit:
@@ -77,7 +79,7 @@ The OAuth redirect uses Home Assistant's standard redirect address (`async_get_r
 
 ### Reconfigure
 
-**Reconfigure** on the entry lets you change the API key, model, tool-call cap and thinking level. The MCP server URL cannot be changed there, because a new server means a new sign-in. Remove the entry and add it again instead.
+**Reconfigure** on the entry lets you change the API key, model, step limit and thinking level. The MCP server URL cannot be changed there, because a new server means a new sign-in. Remove the entry and add it again instead.
 
 ### Re-authentication
 
@@ -126,7 +128,7 @@ If Gemini returns text that is not valid JSON, the action fails with an error an
 
 ## Debugging
 
-Enable debug logging to get a per-turn timing line (MCP connect time, Gemini and tool time, which tools were called, token counts):
+Enable debug logging to get a line per step (Gemini time, time to first text, tokens, tools called) and a per-turn timing line (MCP connect time, Gemini and tool time, which tools were called, steps used, token counts):
 
 ```yaml
 logger:
@@ -134,13 +136,13 @@ logger:
     custom_components.gemini_mcp_assistant: debug
 ```
 
-A warning is logged when the tool-call cap is hit, and when a thinking level is rejected and raised.
+A warning is logged when the step limit is reached, when a tool call fails, and when a thinking level is rejected and raised.
 
 ## Known limitations
 
 These are taken from the code and its own comments.
 
-- **Tool calls from earlier turns are not replayed.** Only system, user and assistant text are converted to Gemini contents.
+- **Tool calls from earlier turns are not replayed to Gemini.** They are in Home Assistant's chat log, but only system, user and assistant text from earlier turns are sent back to Gemini. Within a turn, the full tool exchange is kept.
 - **A fresh MCP session per turn.** Simple and stateless, but every turn pays the connection setup cost. The code notes where to move it for a long-lived session.
 - **Some boolean JSON Schema constraints are dropped from MCP tool schemas.** `GeminiSafeClientSession` removes sub-schemas like `"additionalProperties": false` because the `google-genai` schema converter crashes on them. This only loosens what the model sees.
-- **Home Assistant version.** Chat log writes use `ChatLog.async_add_assistant_content_without_tools`. AI Task structures are converted with `probatio.to_openapi` on Home Assistant 2026.9 and later, and with `voluptuous_openapi.convert` on older releases.
+- **Home Assistant version.** The reply is streamed with `ChatLog.async_add_delta_content_stream`, with tool calls marked `external` (run by this integration over MCP, not by Home Assistant's LLM API). AI Task structures are converted with `probatio.to_openapi` on Home Assistant 2026.9 and later, and with `voluptuous_openapi.convert` on older releases.

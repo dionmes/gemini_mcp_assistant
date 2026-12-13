@@ -1,25 +1,28 @@
 """Shared Gemini + MCP agent used by both the conversation and ai_task platforms.
 
-Design intent: this is deliberately "dumb". It doesn't implement its own
-tool-calling loop or maintain its own memory. Instead:
+The agent runs its own tool loop, one "step" per Gemini request:
 
-  - Conversation history / task instructions come in via HA's ChatLog
-    (already tracked by Home Assistant per conversation_id).
-  - Tool access comes from handing an active MCP `ClientSession` straight to
-    the google-genai SDK as a `tool`. The SDK lists the MCP server's tools
-    and calls them itself (its "automatic function calling" support), which
-    is what lets this stay a thin wrapper instead of a hand-rolled agent loop.
+  1. Send the conversation so far to Gemini, with the MCP server's tools
+     declared as functions, and stream the reply.
+  2. Stream text into Home Assistant's ChatLog as it arrives (so Assist can
+     show it and voice can start speaking early), and record each tool call.
+  3. If the model asked for tools, call them on the MCP session (in parallel),
+     record each result in the ChatLog, send the results back, and repeat.
+  4. Stop when the model answers without asking for a tool, or when the step
+     limit is reached: the last allowed step runs with tools switched off, so
+     the model has to answer from what it already has.
 
-That MCP session should point at Home Assistant's own MCP Server integration
-(the same endpoint you're already using elsewhere, e.g. via mcp-proxy in
-streamable-http mode). HA's own exposed-entity list still governs what's
-reachable -- this only changes *how* those tools are fetched/called (over
-MCP) instead of HA's built-in llm_api tool wiring.
+Conversation history and task instructions come from the ChatLog that Home
+Assistant keeps per conversation_id. Tools come from an MCP session, normally
+Home Assistant's own MCP Server integration, so HA's exposed-entity settings
+still decide what is reachable. Tool calls are recorded in the ChatLog as
+"external" calls: this agent runs them over MCP, not HA's llm_api.
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-import functools
+import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 import logging
 import time
 from typing import Any
@@ -33,9 +36,13 @@ from mcp.client.streamable_http import streamable_http_client
 
 from homeassistant.components import conversation as ha_conversation
 from homeassistant.exceptions import HomeAssistantError, OAuth2TokenRequestReauthError
+from homeassistant.helpers import llm
 
 from .const import (
     DEFAULT_CONVERSATION_PROMPT,
+    DEFAULT_MAX_TOOL_ITERATIONS,
+    MAX_STEPS_MAX,
+    MAX_STEPS_MIN,
     THINKING_LEVEL_DEFAULT,
     THINKING_LEVEL_TO_BUDGET,
     THINKING_LEVELS,
@@ -45,6 +52,9 @@ from .oauth import is_unauthorized, mcp_http_client
 _LOGGER = logging.getLogger(__name__)
 
 type TokenProvider = Callable[[], Awaitable[str]]
+type StreamDelta = (
+    ha_conversation.AssistantContentDeltaDict | ha_conversation.ToolResultContentDeltaDict
+)
 
 SIGN_IN_EXPIRED = (
     "The sign-in to the MCP server has expired or was revoked. Re-authenticate "
@@ -59,9 +69,63 @@ GEMINI_HTTP_OPTIONS = genai_types.HttpOptions(
     retry_options=genai_types.HttpRetryOptions(attempts=2, initial_delay=1.0, max_delay=4.0),
 )
 
+# One MCP tool call may take at most this long; after that the model gets an
+# error result for it and the turn goes on.
+TOOL_TIMEOUT_SECONDS = 60.0
+
 # Turns slower than this log where their time went at WARNING, so slow replies
 # can be diagnosed from the Home Assistant log; faster ones log at DEBUG.
 SLOW_TURN_SECONDS = 8.0
+
+# Sent with the tool results before the last allowed step.
+LAST_STEP_NOTE = (
+    "This is the last step for this request: tools are no longer available. "
+    "Answer now with the information you already have."
+)
+
+# Spoken when the step limit ends a turn without any answer text.
+STEP_LIMIT_REPLY = (
+    "Sorry, I couldn't finish that within {steps} steps. Please try again, "
+    "or ask for less at once."
+)
+
+_NO_FUNCTION_CALLING = genai_types.ToolConfig(
+    function_calling_config=genai_types.FunctionCallingConfig(
+        mode=genai_types.FunctionCallingConfigMode.NONE
+    )
+)
+
+
+def clamp_max_steps(value: Any) -> int:
+    """Return `value` as a step limit within MAX_STEPS_MIN..MAX_STEPS_MAX."""
+    try:
+        steps = int(value)
+    except (TypeError, ValueError):
+        steps = DEFAULT_MAX_TOOL_ITERATIONS
+    return max(MAX_STEPS_MIN, min(MAX_STEPS_MAX, steps))
+
+
+@dataclass
+class _StepStats:
+    """Timing and size of one step (one Gemini request plus its tool calls)."""
+
+    number: int
+    gemini_seconds: float = 0.0
+    first_text_seconds: float | None = None
+    tools_seconds: float = 0.0
+    tool_calls: list[str] = field(default_factory=list)
+    usage: genai_types.GenerateContentResponseUsageMetadata | None = None
+
+
+@dataclass
+class _TurnStats:
+    """Where one turn's time went, for the per-step and per-turn log lines."""
+
+    max_steps: int
+    started: float = field(default_factory=time.monotonic)
+    connected: float | None = None
+    steps: list[_StepStats] = field(default_factory=list)
+    hit_limit: bool = False
 
 
 class GeminiMcpAgent:
@@ -73,7 +137,7 @@ class GeminiMcpAgent:
         model: str,
         mcp_url: str,
         token_provider: TokenProvider | None,
-        max_tool_iterations: int,
+        max_steps: int,
         thinking_level: str = THINKING_LEVEL_DEFAULT,
         on_unauthorized: Callable[[], Any] | None = None,
         context_provider: Callable[[], str | None] | None = None,
@@ -85,7 +149,7 @@ class GeminiMcpAgent:
         self._on_unauthorized = on_unauthorized
         # Returns extra instructions built fresh each turn (the entity overview).
         self._context_provider = context_provider
-        self._max_tool_iterations = max_tool_iterations
+        self._max_steps = clamp_max_steps(max_steps)
         self._thinking_level = thinking_level
         self._thinking_config = _thinking_config(model, thinking_level)
 
@@ -97,11 +161,13 @@ class GeminiMcpAgent:
         instructions: str | None = None,
         response_schema: dict[str, Any] | None = None,
     ) -> str:
-        """Send the chat log to Gemini with MCP tools attached; return reply text.
+        """Run one turn, streaming it into `chat_log`; return the final reply text.
 
-        The reply is also added to `chat_log` as assistant content from
-        `agent_id`, so the next turn's history includes it. `response_schema`
-        is a JSON Schema the reply must follow (sent as JSON output).
+        Text, tool calls and tool results are added to `chat_log` as they
+        happen, as content from `agent_id`, so Assist can show (and speak) the
+        reply while the turn is still running, and the next turn's history
+        includes it. `response_schema` is a JSON Schema the final reply must
+        follow (sent as JSON output).
 
         Raises HomeAssistantError with a readable message when the MCP sign-in
         has expired or was revoked; reauth has then already been started.
@@ -110,8 +176,8 @@ class GeminiMcpAgent:
             headers = None
             if self._token_provider is not None:
                 headers = {"Authorization": f"Bearer {await self._token_provider()}"}
-            reply_text = await self._async_generate(
-                chat_log, instructions, response_schema, headers
+            await self._async_generate(
+                chat_log, agent_id, instructions, response_schema, headers
             )
         except OAuth2TokenRequestReauthError as err:
             # The refresh token was refused; OAuth2Session started reauth.
@@ -129,18 +195,19 @@ class GeminiMcpAgent:
                 raise leaf from err
             raise
 
-        chat_log.async_add_assistant_content_without_tools(
-            ha_conversation.AssistantContent(agent_id=agent_id, content=reply_text)
-        )
-        return reply_text
+        last = chat_log.content[-1]
+        if isinstance(last, ha_conversation.AssistantContent):
+            return last.content or ""
+        return ""
 
     async def _async_generate(
         self,
         chat_log: ha_conversation.ChatLog,
+        agent_id: str,
         instructions: str | None,
         response_schema: dict[str, Any] | None,
         headers: dict[str, str] | None,
-    ) -> str:
+    ) -> None:
         """Run one turn over a fresh MCP session sending `headers`."""
         contents, system_instruction = _chat_log_to_genai_contents(
             chat_log, instructions or DEFAULT_CONVERSATION_PROMPT
@@ -153,7 +220,7 @@ class GeminiMcpAgent:
         # into __init__ / async_setup_entry and keep it open for the entry's
         # lifetime instead -- nothing else here depends on the session being
         # short-lived.
-        started = time.monotonic()
+        stats = _TurnStats(max_steps=self._max_steps)
         async with (
             mcp_http_client(headers) as http_client,
             streamable_http_client(self._mcp_url, http_client=http_client) as (
@@ -163,103 +230,185 @@ class GeminiMcpAgent:
         ):
             async with GeminiSafeClientSession(read, write) as session:
                 await session.initialize()
-                connected = time.monotonic()
+                tools = (await session.list_tools()).tools
+                stats.connected = time.monotonic()
 
-                # Pass the config as a dict, not a GenerateContentConfig: the
-                # SDK deep-copies config objects, which fails on the live MCP
-                # session ("cannot pickle '_asyncio.Future' object"). A dict is
-                # turned into a fresh config without copying the session.
-                config: dict[str, Any] = {
-                    "system_instruction": system_instruction,
-                    "tools": [session],  # MCP tools; SDK lists + calls them itself
-                    "automatic_function_calling": genai_types.AutomaticFunctionCallingConfig(
-                        maximum_remote_calls=self._max_tool_iterations
+                config = genai_types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    tools=_function_tools(tools),
+                    # This agent runs the tool loop itself.
+                    automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(
+                        disable=True
                     ),
-                }
+                )
                 if response_schema is not None:
-                    config["response_mime_type"] = "application/json"
-                    config["response_json_schema"] = response_schema
+                    config.response_mime_type = "application/json"
+                    config.response_json_schema = response_schema
 
-                while True:
-                    config["thinking_config"] = self._thinking_config
-                    try:
-                        response = await self._client.aio.models.generate_content(
-                            model=self._model,
-                            contents=contents,
-                            config=config,
-                        )
-                        break
-                    except genai_errors.ClientError as err:
-                        if not self._raise_thinking_level(err):
-                            raise
+                async for _content in chat_log.async_add_delta_content_stream(
+                    agent_id, self._run_steps(session, contents, config, stats)
+                ):
+                    pass
 
-                if response.function_calls:
-                    response = await self._answer_without_tools(
-                        contents, config, response
-                    )
+        _log_turn_stats(stats, session.tool_timings)
 
-        _log_turn_stats(response, started, connected, session.tool_timings)
-
-        # async_generate adds this to the chat log for the next turn's history.
-        return response.text or ""
-
-    async def _answer_without_tools(
+    async def _run_steps(
         self,
+        session: GeminiSafeClientSession,
         contents: list[genai_types.Content],
-        config: dict[str, Any],
-        response: genai_types.GenerateContentResponse,
-    ) -> genai_types.GenerateContentResponse:
-        """Get a text answer after the tool-call limit cut the model off.
+        config: genai_types.GenerateContentConfig,
+        stats: _TurnStats,
+    ) -> AsyncGenerator[StreamDelta]:
+        """The agent loop, as a stream of ChatLog deltas.
 
-        `maximum_remote_calls` caps requests to Gemini, not tool calls. When the
-        model still asks for a tool on the last allowed request, the SDK returns
-        that unrun call instead of an answer. Reply to the call with an error and
-        make one more request with function calling off, so the model answers
-        from the tool results it already has.
+        Each step starts a new assistant message and streams Gemini's reply
+        into it: text as it arrives, and each tool call as soon as it is known
+        (marked external, so the ChatLog records it without running it). The
+        tool results are then streamed as tool_result messages.
         """
-        _LOGGER.warning(
-            "Hit the limit of %s Gemini requests per turn with tool calls still "
-            "pending; asking the model to answer without more tools. Raise "
-            "\"Max tool-call round trips per turn\" if this happens often",
-            self._max_tool_iterations,
-        )
-        history = list(response.automatic_function_calling_history or contents)
-        history.append(response.candidates[0].content)
-        history.append(
-            genai_types.Content(
-                role="user",
-                parts=[
+        for number in range(1, self._max_steps + 1):
+            step = _StepStats(number=number)
+            stats.steps.append(step)
+            last_step = number == self._max_steps
+            step_config = config
+            if last_step and config.tools:
+                # Out of steps: the model has to answer now.
+                stats.hit_limit = True
+                step_config = config.model_copy(update={"tool_config": _NO_FUNCTION_CALLING})
+                _LOGGER.warning(
+                    "Reached the limit of %d steps with tool calls still being "
+                    "made; asking the model to answer without more tools. Raise "
+                    "the step limit if this happens often",
+                    self._max_steps,
+                )
+
+            yield {"role": "assistant"}
+            parts: list[genai_types.Part] = []
+            calls: list[tuple[genai_types.FunctionCall, llm.ToolInput]] = []
+            text = ""
+            finish_reason: Any = None
+            request_started = time.monotonic()
+            async for chunk in self._async_stream(contents, step_config):
+                if chunk.usage_metadata is not None:
+                    step.usage = chunk.usage_metadata
+                if chunk.prompt_feedback is not None and chunk.prompt_feedback.block_reason:
+                    raise HomeAssistantError(
+                        "Gemini blocked the request: "
+                        f"{chunk.prompt_feedback.block_reason_message or chunk.prompt_feedback.block_reason}"
+                    )
+                if not chunk.candidates:
+                    continue
+                candidate = chunk.candidates[0]
+                finish_reason = candidate.finish_reason or finish_reason
+                if candidate.content is None or not candidate.content.parts:
+                    continue
+                for part in candidate.content.parts:
+                    # Keep every part as sent, thought signatures included:
+                    # Gemini 3 needs them back with the function calls.
+                    parts.append(part)
+                    if part.text and not part.thought:
+                        if step.first_text_seconds is None:
+                            step.first_text_seconds = time.monotonic() - request_started
+                        text += part.text
+                        yield {"content": part.text}
+                    if part.function_call is not None:
+                        call = part.function_call
+                        tool_input = _tool_input(call)
+                        calls.append((call, tool_input))
+                        step.tool_calls.append(tool_input.tool_name)
+                        yield {"tool_calls": [tool_input]}
+            step.gemini_seconds = time.monotonic() - request_started
+
+            if parts:
+                contents.append(genai_types.Content(role="model", parts=parts))
+
+            if not calls or last_step:
+                if not text.strip():
+                    if stats.hit_limit:
+                        yield {"content": STEP_LIMIT_REPLY.format(steps=self._max_steps)}
+                    elif finish_reason not in (None, genai_types.FinishReason.STOP):
+                        raise HomeAssistantError(
+                            f"Gemini stopped without an answer (reason: {finish_reason})"
+                        )
+                _log_step(stats, step)
+                return
+
+            tools_started = time.monotonic()
+            results = await asyncio.gather(
+                *(self._async_call_tool(session, tool_input) for _, tool_input in calls)
+            )
+            step.tools_seconds = time.monotonic() - tools_started
+
+            response_parts: list[genai_types.Part] = []
+            for (call, tool_input), result in zip(calls, results, strict=True):
+                yield {
+                    "role": "tool_result",
+                    "tool_call_id": tool_input.id,
+                    "tool_name": tool_input.tool_name,
+                    "tool_result": result,
+                }
+                response_parts.append(
                     genai_types.Part(
                         function_response=genai_types.FunctionResponse(
-                            id=call.id,
-                            name=call.name,
-                            response={
-                                "error": "Tool-call limit reached. Answer with "
-                                "the information you already have."
-                            },
+                            id=call.id, name=call.name, response=result
                         )
                     )
-                    for call in response.function_calls
-                ],
-            )
-        )
-        final_config = {
-            **config,
-            "automatic_function_calling": genai_types.AutomaticFunctionCallingConfig(
-                disable=True
-            ),
-            "tool_config": genai_types.ToolConfig(
-                function_calling_config=genai_types.FunctionCallingConfig(
-                    mode=genai_types.FunctionCallingConfigMode.NONE
                 )
-            ),
-        }
-        final = await self._client.aio.models.generate_content(
-            model=self._model, contents=history, config=final_config
-        )
-        # Keep the tool rounds on the result, for the debug turn stats.
-        final.automatic_function_calling_history = history
-        return final
+            if number + 1 == self._max_steps:
+                response_parts.append(genai_types.Part(text=LAST_STEP_NOTE))
+            contents.append(genai_types.Content(role="user", parts=response_parts))
+            _log_step(stats, step)
+
+    async def _async_stream(
+        self,
+        contents: list[genai_types.Content],
+        config: genai_types.GenerateContentConfig,
+    ) -> AsyncIterator[genai_types.GenerateContentResponse]:
+        """Stream one Gemini request, stepping up the thinking level if rejected.
+
+        The request is only sent when the stream is first read, so a rejected
+        thinking level shows up on the first chunk, before anything was yielded.
+        """
+        while True:
+            stream = await self._client.aio.models.generate_content_stream(
+                model=self._model,
+                contents=contents,
+                config=config.model_copy(update={"thinking_config": self._thinking_config}),
+            )
+            try:
+                first = await anext(stream)
+            except StopAsyncIteration:
+                return
+            except genai_errors.ClientError as err:
+                if self._raise_thinking_level(err):
+                    continue
+                raise
+            yield first
+            async for chunk in stream:
+                yield chunk
+            return
+
+    async def _async_call_tool(
+        self, session: GeminiSafeClientSession, tool_input: llm.ToolInput
+    ) -> dict[str, Any]:
+        """Call one MCP tool and return its result as a JSON object for Gemini.
+
+        Failures become an error result the model can read, except a refused
+        sign-in, which ends the turn (and starts reauth).
+        """
+        try:
+            result = await session.call_tool(
+                tool_input.tool_name,
+                tool_input.tool_args,
+                read_timeout_seconds=TOOL_TIMEOUT_SECONDS,
+            )
+        except Exception as err:
+            if is_unauthorized(err):
+                raise
+            err = _single_leaf(err)
+            _LOGGER.warning("Tool %s failed: %r", tool_input.tool_name, err)
+            return {"error": f"{type(err).__name__}: {err}"}
+        return _tool_result_to_json(result)
 
     def _raise_thinking_level(self, err: genai_errors.ClientError) -> bool:
         """Step up to the next thinking level if `err` rejected the current one.
@@ -289,41 +438,102 @@ class GeminiMcpAgent:
         return True
 
 
-def _log_turn_stats(
-    response: genai_types.GenerateContentResponse,
-    started: float,
-    connected: float,
-    tool_timings: list[tuple[str, float, int]],
-) -> None:
-    """Log where a turn's time went: MCP setup, each tool call, Gemini, tokens.
+def _tool_input(call: genai_types.FunctionCall) -> llm.ToolInput:
+    """The ChatLog record of a Gemini function call, run by us (external)."""
+    tool_input = llm.ToolInput(
+        tool_name=call.name or "", tool_args=dict(call.args or {}), external=True
+    )
+    if call.id:
+        tool_input.id = call.id
+    return tool_input
+
+
+def _function_tools(mcp_tools: list[Any]) -> list[genai_types.Tool] | None:
+    """Declare the MCP server's tools to Gemini as one function-calling tool."""
+    declarations = [
+        declaration
+        for tool in _mcp_utils.mcp_to_gemini_tools(mcp_tools)
+        for declaration in tool.function_declarations or []
+    ]
+    if not declarations:
+        return None
+    return [genai_types.Tool(function_declarations=declarations)]
+
+
+def _tool_result_to_json(result: Any) -> dict[str, Any]:
+    """Turn an MCP CallToolResult into the JSON object Gemini gets back."""
+    texts: list[str] = []
+    for item in getattr(result, "content", None) or []:
+        text = getattr(item, "text", None)
+        texts.append(
+            text if text is not None else f"[{getattr(item, 'type', 'non-text')} content omitted]"
+        )
+    text = "\n".join(texts)
+    if getattr(result, "is_error", False):
+        return {"error": text or "The tool call failed"}
+    response: dict[str, Any] = {"result": text}
+    structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        response["structured_content"] = structured
+    return response
+
+
+def _usage_text(usage: genai_types.GenerateContentResponseUsageMetadata | None) -> str:
+    if usage is None:
+        return "tokens unknown"
+    return (
+        f"{usage.prompt_token_count} prompt, {usage.thoughts_token_count or 0} "
+        f"thinking, {usage.candidates_token_count or 0} output tokens"
+    )
+
+
+def _log_step(stats: _TurnStats, step: _StepStats) -> None:
+    """Log one finished step at DEBUG."""
+    if not _LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    _LOGGER.debug(
+        "Step %d/%d: Gemini %.1fs%s, %s; %s",
+        step.number,
+        stats.max_steps,
+        step.gemini_seconds,
+        f" (first text after {step.first_text_seconds:.1f}s)"
+        if step.first_text_seconds is not None
+        else "",
+        _usage_text(step.usage),
+        f"tools {step.tools_seconds:.1f}s [{', '.join(step.tool_calls)}]"
+        if step.tool_calls
+        else "final answer",
+    )
+
+
+def _log_turn_stats(stats: _TurnStats, tool_timings: list[tuple[str, float, int]]) -> None:
+    """Log where a turn's time went: MCP setup, each tool call, Gemini, steps.
 
     At WARNING when the turn was slow (see SLOW_TURN_SECONDS), else DEBUG.
     """
-    total = time.monotonic() - started
+    total = time.monotonic() - stats.started
     level = logging.WARNING if total >= SLOW_TURN_SECONDS else logging.DEBUG
     if not _LOGGER.isEnabledFor(level):
         return
-    tools_time = sum(seconds for _, seconds, _ in tool_timings)
-    # Each model turn in the AFC history was one Gemini request; plus the final one.
-    requests = 1 + sum(
-        1 for content in response.automatic_function_calling_history or [] if content.role == "model"
-    )
-    usage = response.usage_metadata
+    connect = (stats.connected or stats.started) - stats.started
+    gemini = sum(step.gemini_seconds for step in stats.steps)
+    tools = sum(step.tools_seconds for step in stats.steps)
+    last_usage = stats.steps[-1].usage if stats.steps else None
     _LOGGER.log(
         level,
-        "%sTurn took %.1fs: MCP connect %.1fs, tools %.1fs [%s], Gemini %.1fs over "
-        "%d requests (last request: %s prompt, %s thinking, %s output tokens)",
+        "%sTurn took %.1fs over %d/%d steps%s: MCP connect %.1fs, tools %.1fs [%s], "
+        "Gemini %.1fs (last request: %s)",
         "Slow reply. " if level == logging.WARNING else "",
         total,
-        connected - started,
-        tools_time,
+        len(stats.steps),
+        stats.max_steps,
+        " (step limit reached)" if stats.hit_limit else "",
+        connect,
+        tools,
         ", ".join(f"{name} {seconds:.1f}s/{chars} chars" for name, seconds, chars in tool_timings)
         or "none",
-        max(total - (connected - started) - tools_time, 0.0),
-        requests,
-        usage.prompt_token_count if usage else "?",
-        usage.thoughts_token_count if usage else "?",
-        usage.candidates_token_count if usage else "?",
+        gemini,
+        _usage_text(last_usage),
     )
 
 
@@ -335,7 +545,8 @@ class GeminiSafeClientSession(ClientSession):
     is an object and crashes on JSON Schema's boolean form, e.g.
     `"additionalProperties": false` (AttributeError: 'bool' object has no
     attribute 'items'). One such tool fails the whole turn, so clean the
-    schemas before the SDK lists them.
+    schemas as they are listed, before they are converted to Gemini function
+    declarations.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -426,21 +637,6 @@ def _single_leaf(err: BaseException) -> BaseException:
     return err
 
 
-def cache_mcp_version_lookup() -> None:
-    """Make the SDK's per-request `importlib.metadata.version("mcp")` lookup cached.
-
-    google-genai reads the installed mcp version from disk on every
-    generate_content call with an MCP session (to tag its API client header),
-    which blocks the event loop. Run this once in the executor at setup: it
-    caches the lookup and warms the cache there.
-    """
-    lookup = getattr(_mcp_utils, "version", None)
-    if lookup is None or hasattr(lookup, "cache_info"):
-        return
-    _mcp_utils.version = functools.cache(lookup)
-    _mcp_utils.set_mcp_usage_header({})
-
-
 def _thinking_config(
     model: str, thinking_level: str
 ) -> genai_types.ThinkingConfig | None:
@@ -460,38 +656,36 @@ def _thinking_config(
     )
 
 
+
+
 def _chat_log_to_genai_contents(
     chat_log: ha_conversation.ChatLog, default_instructions: str
 ) -> tuple[list[genai_types.Content], str]:
     """Convert a HA ChatLog into Gemini `contents` plus a system instruction.
 
-    NOTE: the concrete content-item types (SystemContent / UserContent /
-    AssistantContent / ToolResultContent) and their field names have shifted
-    across recent HA core releases as ChatLog/AI Task stabilized through
-    2025 -- double-check these against homeassistant/components/conversation/
-    chat_log.py for the core version you're targeting.
-
-    Tool calls/results from *this* turn are intentionally not replayed here:
-    because the MCP ClientSession is handed to Gemini directly as a tool, the
-    SDK's automatic function-calling loop owns tool calls/results for the
-    turn currently in flight.
+    Earlier turns are replayed as text only: tool calls and results recorded
+    in the ChatLog are skipped (they carry no Gemini thought signatures, and
+    the reply text already says what they did). The turn in flight keeps its
+    own native Gemini contents in the agent loop. Consecutive messages of the
+    same role (a step's text before a tool call, then the final answer) are
+    merged into one.
     """
     system_instruction = default_instructions
     contents: list[genai_types.Content] = []
+
+    def add(role: str, text: str) -> None:
+        if contents and contents[-1].role == role:
+            contents[-1].parts.append(genai_types.Part(text=text))
+        else:
+            contents.append(genai_types.Content(role=role, parts=[genai_types.Part(text=text)]))
 
     for item in chat_log.content:
         if isinstance(item, ha_conversation.SystemContent):
             system_instruction = item.content or system_instruction
         elif isinstance(item, ha_conversation.UserContent):
-            contents.append(
-                genai_types.Content(role="user", parts=[genai_types.Part(text=item.content)])
-            )
+            add("user", item.content)
         elif isinstance(item, ha_conversation.AssistantContent):
             if item.content:
-                contents.append(
-                    genai_types.Content(
-                        role="model", parts=[genai_types.Part(text=item.content)]
-                    )
-                )
+                add("model", item.content)
 
     return contents, system_instruction

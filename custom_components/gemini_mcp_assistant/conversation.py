@@ -32,6 +32,9 @@ class GeminiConversationEntity(conversation.ConversationEntity):
     # CONTROL tells HA this agent can act on the home (it can, via the MCP
     # tools); without it Assist shows "This assistant cannot control your home."
     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
+    # The agent streams its reply into the ChatLog, so Assist can show text
+    # and tool calls as they happen and voice can start speaking early.
+    _attr_supports_streaming = True
 
     def __init__(self, entry: ConfigEntry, agent: GeminiMcpAgent) -> None:
         self._entry = entry
@@ -72,5 +75,7 @@ class GeminiConversationEntity(conversation.ConversationEntity):
         response = intent.IntentResponse(language=user_input.language)
         response.async_set_speech(reply_text)
         return conversation.ConversationResult(
-            response=response, conversation_id=chat_log.conversation_id
+            response=response,
+            conversation_id=chat_log.conversation_id,
+            continue_conversation=getattr(chat_log, "continue_conversation", False),
         )
