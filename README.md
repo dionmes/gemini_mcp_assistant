@@ -8,7 +8,7 @@ A Home Assistant custom integration that uses **Google Gemini** as the language 
 It does not use Home Assistant's built-in LLM API (`llm_api`) for tools. Every tool the model sees comes from the MCP server you point it at. Usually that is Home Assistant's own **MCP Server** integration, so the set of exposed entities is still controlled in Home Assistant, but the tools reach Gemini over MCP.
 
 - Domain: `gemini_mcp_assistant`
-- Version: `0.8.0`
+- Version: `0.8.1`
 - Requirements: `google-genai>=1.51.0`, `mcp>=2.3.0`, `httpx2>=2.10.0`
 - Integration type: `service`, IoT class `cloud_polling`
 
@@ -21,6 +21,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is put togethe
 - **Any streamable-HTTP MCP server.** Works with or without authentication.
 - **OAuth sign-in done for you.** When the MCP server answers `401`, the setup flow follows the MCP authorization spec: protected resource metadata (RFC 9728), authorization server discovery (RFC 8414 / OpenID Connect), dynamic client registration (RFC 7591), and authorization code + PKCE. Tokens are refreshed automatically and Home Assistant asks you to sign in again if they are revoked.
 - **Thinking level control.** `default`, `minimal`, `low`, `medium`, `high`. Mapped to `thinking_level` on Gemini 3+ and to a token `thinking_budget` on Gemini 2.x. If a model rejects a level, the integration steps up to the next one and remembers it.
+- **Images from tools reach the model.** When an MCP tool returns an image (for example a camera snapshot), Gemini gets the image itself, not just a note that there was one: inside the function response on Gemini 3+, and as an image part next to it on Gemini 2.x. The chat log records only the text, with a placeholder per image.
 - **Configurable step limit (2-50).** When a turn reaches the last allowed step, that step runs with tools turned off and the model is told to answer with what it already has. If it still gives no text, the assistant says it could not finish within the limit.
 - **Structured output for AI Tasks.** When a task provides a `structure`, it is converted to JSON Schema and sent to Gemini as `response_json_schema`. The reply is parsed, so the task result is a real object.
 - **Entity overview in every turn.** The entities exposed to Assist (Settings > Voice assistants > Expose) are listed with their area and current state in Gemini's instructions, so a command can be acted on in the first request and simple state questions need no tool call. What the model may actually do is still decided by the MCP server.
@@ -145,4 +146,4 @@ These are taken from the code and its own comments.
 - **Tool calls from earlier turns are not replayed to Gemini.** They are in Home Assistant's chat log, but only system, user and assistant text from earlier turns are sent back to Gemini. Within a turn, the full tool exchange is kept.
 - **A fresh MCP session per turn.** Simple and stateless, but every turn pays the connection setup cost. The code notes where to move it for a long-lived session.
 - **Some boolean JSON Schema constraints are dropped from MCP tool schemas.** `GeminiSafeClientSession` removes sub-schemas like `"additionalProperties": false` because the `google-genai` schema converter crashes on them. This only loosens what the model sees.
-- **Home Assistant version.** The reply is streamed with `ChatLog.async_add_delta_content_stream`, with tool calls marked `external` (run by this integration over MCP, not by Home Assistant's LLM API). AI Task structures are converted with `probatio.to_openapi` on Home Assistant 2026.9 and later, and with `voluptuous_openapi.convert` on older releases.
+- **Home Assistant version.** The reply is streamed with `ChatLog.async_add_delta_content_stream`, with tool calls marked `external` (run by this integration over MCP, not by Home Assistant's LLM API). Tool results are recorded as `llm.ToolResult` on Home Assistant 2026.10 and later, and as the older plain object before that. AI Task structures are converted with `probatio.to_openapi` on Home Assistant 2026.9 and later, and with `voluptuous_openapi.convert` on older releases.
