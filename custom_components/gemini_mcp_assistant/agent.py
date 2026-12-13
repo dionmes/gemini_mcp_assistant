@@ -51,6 +51,18 @@ SIGN_IN_EXPIRED = (
     "Gemini MCP Assistant under Settings > Devices & services."
 )
 
+# google-genai sets no timeout and makes no retries by default, so one stalled
+# Gemini request would hold the reply indefinitely. Bound each request, and
+# retry once, shortly, on 408/429/5xx and connection errors.
+GEMINI_HTTP_OPTIONS = genai_types.HttpOptions(
+    timeout=60_000,  # milliseconds, per request
+    retry_options=genai_types.HttpRetryOptions(attempts=2, initial_delay=1.0, max_delay=4.0),
+)
+
+# Turns slower than this log where their time went at WARNING, so slow replies
+# can be diagnosed from the Home Assistant log; faster ones log at DEBUG.
+SLOW_TURN_SECONDS = 8.0
+
 
 class GeminiMcpAgent:
     """Runs one Gemini turn against a HA ChatLog, with tools supplied via MCP."""
@@ -64,12 +76,15 @@ class GeminiMcpAgent:
         max_tool_iterations: int,
         thinking_level: str = THINKING_LEVEL_DEFAULT,
         on_unauthorized: Callable[[], Any] | None = None,
+        context_provider: Callable[[], str | None] | None = None,
     ) -> None:
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(api_key=api_key, http_options=GEMINI_HTTP_OPTIONS)
         self._model = model
         self._mcp_url = mcp_url
         self._token_provider = token_provider
         self._on_unauthorized = on_unauthorized
+        # Returns extra instructions built fresh each turn (the entity overview).
+        self._context_provider = context_provider
         self._max_tool_iterations = max_tool_iterations
         self._thinking_level = thinking_level
         self._thinking_config = _thinking_config(model, thinking_level)
@@ -130,6 +145,8 @@ class GeminiMcpAgent:
         contents, system_instruction = _chat_log_to_genai_contents(
             chat_log, instructions or DEFAULT_CONVERSATION_PROMPT
         )
+        if self._context_provider is not None and (context := self._context_provider()):
+            system_instruction = f"{system_instruction}\n\n{context}"
 
         # A fresh MCP session per turn keeps this simple and stateless. If
         # per-turn connection overhead becomes a problem, move this session
@@ -181,8 +198,7 @@ class GeminiMcpAgent:
                         contents, config, response
                     )
 
-        if _LOGGER.isEnabledFor(logging.DEBUG):
-            _log_turn_stats(response, started, connected)
+        _log_turn_stats(response, started, connected, session.tool_timings)
 
         # async_generate adds this to the chat log for the next turn's history.
         return response.text or ""
@@ -274,28 +290,37 @@ class GeminiMcpAgent:
 
 
 def _log_turn_stats(
-    response: genai_types.GenerateContentResponse, started: float, connected: float
+    response: genai_types.GenerateContentResponse,
+    started: float,
+    connected: float,
+    tool_timings: list[tuple[str, float, int]],
 ) -> None:
-    """Log where a turn's time went: MCP setup, Gemini rounds, tools, tokens."""
-    tool_calls: list[str] = []
-    tool_result_chars = 0
-    for content in response.automatic_function_calling_history or []:
-        for part in content.parts or []:
-            if part.function_call:
-                tool_calls.append(part.function_call.name or "?")
-            if part.function_response:
-                tool_result_chars += len(str(part.function_response.response))
+    """Log where a turn's time went: MCP setup, each tool call, Gemini, tokens.
+
+    At WARNING when the turn was slow (see SLOW_TURN_SECONDS), else DEBUG.
+    """
+    total = time.monotonic() - started
+    level = logging.WARNING if total >= SLOW_TURN_SECONDS else logging.DEBUG
+    if not _LOGGER.isEnabledFor(level):
+        return
+    tools_time = sum(seconds for _, seconds, _ in tool_timings)
+    # Each model turn in the AFC history was one Gemini request; plus the final one.
+    requests = 1 + sum(
+        1 for content in response.automatic_function_calling_history or [] if content.role == "model"
+    )
     usage = response.usage_metadata
-    _LOGGER.debug(
-        "Turn took %.1fs (MCP connect %.1fs, Gemini + tools %.1fs); "
-        "%d tool calls %s returning %d chars; last request: %s prompt tokens, "
-        "%s thinking tokens, %s output tokens",
-        time.monotonic() - started,
+    _LOGGER.log(
+        level,
+        "%sTurn took %.1fs: MCP connect %.1fs, tools %.1fs [%s], Gemini %.1fs over "
+        "%d requests (last request: %s prompt, %s thinking, %s output tokens)",
+        "Slow reply. " if level == logging.WARNING else "",
+        total,
         connected - started,
-        time.monotonic() - connected,
-        len(tool_calls),
-        tool_calls,
-        tool_result_chars,
+        tools_time,
+        ", ".join(f"{name} {seconds:.1f}s/{chars} chars" for name, seconds, chars in tool_timings)
+        or "none",
+        max(total - (connected - started) - tools_time, 0.0),
+        requests,
         usage.prompt_token_count if usage else "?",
         usage.thoughts_token_count if usage else "?",
         usage.candidates_token_count if usage else "?",
@@ -313,6 +338,11 @@ class GeminiSafeClientSession(ClientSession):
     schemas before the SDK lists them.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Initialize; also records each tool call's duration for the turn stats."""
+        super().__init__(*args, **kwargs)
+        self.tool_timings: list[tuple[str, float, int]] = []
+
     async def list_tools(self, *args: Any, **kwargs: Any) -> Any:
         """List the server's tools with Gemini-safe input schemas."""
         result = await super().list_tools(*args, **kwargs)
@@ -321,6 +351,17 @@ class GeminiSafeClientSession(ClientSession):
             for tool in result.tools
         ]
         return result
+
+    async def call_tool(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Call a tool, recording how long it took and how much it returned."""
+        started = time.monotonic()
+        chars = 0
+        try:
+            result = await super().call_tool(name, *args, **kwargs)
+            chars = sum(len(getattr(item, "text", "") or "") for item in result.content)
+            return result
+        finally:
+            self.tool_timings.append((name, time.monotonic() - started, chars))
 
 
 # JSON Schema keywords whose value is a schema, a list of schemas, or a map of

@@ -8,7 +8,7 @@ A Home Assistant custom integration that uses **Google Gemini** as the language 
 It does not use Home Assistant's built-in LLM API (`llm_api`) for tools. Every tool the model sees comes from the MCP server you point it at. Usually that is Home Assistant's own **MCP Server** integration, so the set of exposed entities is still controlled in Home Assistant, but the tools reach Gemini over MCP.
 
 - Domain: `gemini_mcp_assistant`
-- Version: `0.5.0`
+- Version: `0.6.0`
 - Requirements: `google-genai>=1.51.0`, `mcp>=2.3.0`, `httpx2>=2.10.0`
 - Integration type: `service`, IoT class `cloud_polling`
 
@@ -22,6 +22,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is put togethe
 - **Thinking level control.** `default`, `minimal`, `low`, `medium`, `high`. Mapped to `thinking_level` on Gemini 3+ and to a token `thinking_budget` on Gemini 2.x. If a model rejects a level, the integration steps up to the next one and remembers it.
 - **Tool-call cap with a graceful finish.** When the cap is reached with tool calls still pending, the model is asked once more, with tools turned off, to answer from what it already has.
 - **Structured output for AI Tasks.** When a task provides a `structure`, it is converted to JSON Schema and sent to Gemini as `response_json_schema`. The reply is parsed, so the task result is a real object.
+- **Entity overview in every turn.** The entities exposed to Assist (Settings > Voice assistants > Expose) are listed with their area and current state in Gemini's instructions, so a command can be acted on in the first request and simple state questions need no tool call. What the model may actually do is still decided by the MCP server.
+- **Bounded Gemini requests.** Each Gemini request times out after 60 seconds and is retried once on 408/429/5xx and connection errors.
+- **Slow-turn logging.** A turn taking 8 seconds or more logs a warning showing where the time went (MCP connect, each tool call, Gemini); faster turns log the same at debug level.
 - **Conversation history.** Each reply is written back to Home Assistant's chat log, so follow-up questions in the same conversation see earlier answers.
 
 ## Installation
