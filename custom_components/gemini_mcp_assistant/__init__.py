@@ -1,20 +1,21 @@
 """The Gemini MCP Assistant integration.
 
 Provides both a `conversation` entity and an `ai_task` entity backed by a
-single, shared, deliberately basic agent (see agent.py): Gemini as the LLM,
+single, shared agent that runs its own tool loop (see agent.py): Gemini as the LLM,
 an MCP server as the tool source. When the MCP server requires a sign-in,
 the config flow stored an OAuth token; it is refreshed here as needed.
 """
 from __future__ import annotations
 
 from functools import partial
+import logging
 from typing import cast
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 
-from .agent import GeminiMcpAgent, TokenProvider, cache_mcp_version_lookup
+from .agent import GeminiMcpAgent, TokenProvider, clamp_max_steps
 from .const import (
     CONF_AUTH_IMPLEMENTATION,
     CONF_GEMINI_API_KEY,
@@ -31,6 +32,8 @@ from .context import async_entity_overview
 from .oauth import McpOAuth2Implementation
 
 PLATFORMS = ["conversation", "ai_task"]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def _async_token_provider(
@@ -72,16 +75,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             token_provider=token_provider,
             on_unauthorized=partial(entry.async_start_reauth, hass),
             context_provider=partial(async_entity_overview, hass),
-            max_tool_iterations=entry.data.get(
+            max_steps=entry.data.get(
                 CONF_MAX_TOOL_ITERATIONS, DEFAULT_MAX_TOOL_ITERATIONS
             ),
             thinking_level=entry.data.get(CONF_THINKING_LEVEL, DEFAULT_THINKING_LEVEL),
         )
     )
-    await hass.async_add_executor_job(cache_mcp_version_lookup)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = agent
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate an entry to the current config version.
+
+    1.2: "max_tool_iterations" became the agent's step limit, 2-50. Keep the
+    configured value, clamped to that range.
+    """
+    if entry.version > 1:
+        return False  # Written by a newer version of the integration.
+    if entry.minor_version < 2:
+        data = dict(entry.data)
+        if CONF_MAX_TOOL_ITERATIONS in data:
+            data[CONF_MAX_TOOL_ITERATIONS] = clamp_max_steps(data[CONF_MAX_TOOL_ITERATIONS])
+        hass.config_entries.async_update_entry(entry, data=data, minor_version=2)
+        _LOGGER.debug(
+            "Migrated entry to 1.2, step limit %s", data.get(CONF_MAX_TOOL_ITERATIONS)
+        )
     return True
 
 
