@@ -26,7 +26,11 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from yarl import URL
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    OAuth2TokenRequestReauthError,
+    OAuth2TokenRequestTransientError,
+)
 from homeassistant.helpers.config_entry_oauth2_flow import (
     LocalOAuth2ImplementationWithPkce,
 )
@@ -52,6 +56,11 @@ CLIENT_NAME = "Gemini MCP Assistant (Home Assistant)"
 # 300s read because the server may hold the response stream open.
 _MCP_TIMEOUT = 30.0
 _MCP_SSE_READ_TIMEOUT = 300.0
+
+# Token endpoint statuses that really mean the sign-in is gone (RFC 6749 §5.2:
+# invalid_grant and the like are 400, invalid_client may be 401). Any other
+# 4xx says nothing about the refresh token.
+_REAUTH_STATUSES = frozenset({400, 401})
 
 _RESOURCE_METADATA_RE = re.compile(r'resource_metadata="([^"]+)"')
 _SCOPE_RE = re.compile(r'scope="([^"]+)"')
@@ -370,6 +379,38 @@ class McpOAuth2Implementation(LocalOAuth2ImplementationWithPkce):
             data["resource"] = self._resource
         data.update(super().extra_authorize_data)
         return data
+
+    async def _async_refresh_token(self, token: dict) -> dict:
+        """Refresh the token; only ask for a new sign-in when it was refused.
+
+        Home Assistant's helper treats every 4xx from the token endpoint as a
+        refused refresh token and starts reauth. When the authorization server
+        runs inside Home Assistant itself (for example an OIDC provider
+        integration), its token endpoint answers 404 until that integration
+        has loaded, which happens after this one during startup. That
+        answered 404, not an expired sign-in, is why every restart asked for
+        a new sign-in. Anything but 400/401 is now a temporary failure, so
+        setup is retried and the stored refresh token is used once the
+        endpoint is up.
+        """
+        try:
+            return await super()._async_refresh_token(token)
+        except OAuth2TokenRequestReauthError as err:
+            if err.status in _REAUTH_STATUSES:
+                raise
+            _LOGGER.info(
+                "Token endpoint %s answered %s to a refresh; retrying later",
+                self.token_url,
+                err.status,
+            )
+            raise OAuth2TokenRequestTransientError(
+                request_info=err.request_info,
+                history=err.history,
+                status=err.status,
+                message=err.message,
+                headers=err.headers,
+                domain=self.service_domain,
+            ) from err
 
 
 def _same_resource(resource: Any, url: str) -> bool:

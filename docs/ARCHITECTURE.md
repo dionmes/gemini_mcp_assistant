@@ -38,7 +38,7 @@ All integration files are in `custom_components/gemini_mcp_assistant/`.
 
 | File | Role |
 |---|---|
-| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.5.0`, code owner `@dionmes`. |
+| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.5.1`, code owner `@dionmes`. |
 | `const.py` | Config keys, defaults (`gemini-2.5-pro`, 6 tool iterations, `default` thinking), thinking levels and their 2.x token budgets, the default system prompt. |
 | `__init__.py` | Entry setup and unload. Builds the token provider (if signed in), builds one `GeminiMcpAgent` in the executor, stores it in `hass.data[DOMAIN][entry_id]`, and forwards to the `conversation` and `ai_task` platforms. |
 | `agent.py` | `GeminiMcpAgent`, the shared core. Also `GeminiSafeClientSession` (schema cleanup), `gemini_safe_schema`, thinking config mapping, chat log conversion, debug turn stats, and an SDK performance patch. |
@@ -122,6 +122,7 @@ Errors map to form errors or abort reasons: `cannot_connect`, `invalid_auth`, `d
 ## Error handling
 
 - **Refresh token refused** → `OAuth2TokenRequestReauthError`. At setup it fails the entry so Home Assistant asks for reauth; during a turn it becomes a readable `HomeAssistantError`.
+- **Token endpoint not there yet** → Home Assistant's helper maps every 4xx from a refresh to reauth, but only `400`/`401` mean the refresh token was refused (RFC 6749 §5.2). `McpOAuth2Implementation._async_refresh_token` turns any other 4xx (such as the `404` an authorization server running inside Home Assistant answers until it has loaded) into `OAuth2TokenRequestTransientError`, so setup is retried instead of asking for a new sign-in after every restart.
 - **MCP server returns `401` during a turn** → `is_unauthorized` walks the exception, its causes and any exception groups to find an `httpx2` 401. The agent then starts reauth (`entry.async_start_reauth`) and raises the same readable error.
 - **Other failures inside the MCP task group** arrive as an `ExceptionGroup` with one member. `_single_leaf` unwraps it so the real error is raised.
 - **The conversation entity** catches everything and turns it into a spoken error (`"Gemini MCP Assistant failed: …"`). Expected `HomeAssistantError`s log a warning; anything else logs a full traceback.

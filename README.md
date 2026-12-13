@@ -8,7 +8,7 @@ A Home Assistant custom integration that uses **Google Gemini** as the language 
 It does not use Home Assistant's built-in LLM API (`llm_api`) for tools. Every tool the model sees comes from the MCP server you point it at. Usually that is Home Assistant's own **MCP Server** integration, so the set of exposed entities is still controlled in Home Assistant, but the tools reach Gemini over MCP.
 
 - Domain: `gemini_mcp_assistant`
-- Version: `0.5.0`
+- Version: `0.5.1`
 - Requirements: `google-genai>=1.51.0`, `mcp>=2.3.0`, `httpx2>=2.10.0`
 - Integration type: `service`, IoT class `cloud_polling`
 
