@@ -37,7 +37,7 @@ All integration files are in `custom_components/gemini_mcp_assistant/`.
 
 | File | Role |
 |---|---|
-| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.8.0`, code owner `@dionmes`. |
+| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.8.1`, code owner `@dionmes`. |
 | `const.py` | Config keys, defaults (`gemini-2.5-pro`, step limit 10 within 2-50, `default` thinking), thinking levels and their 2.x token budgets, the default system prompt. |
 | `__init__.py` | Entry setup and unload. Builds the token provider (if signed in), builds one `GeminiMcpAgent` (with the entity overview as its context provider) in the executor, stores it in `hass.data[DOMAIN][entry_id]`, and forwards to the `conversation` and `ai_task` platforms. `async_migrate_entry` moves entries to config version 1.2 (step limit clamped to 2-50). |
 | `context.py` | `async_entity_overview`: one line per entity exposed to Assist (`entity_id | name | area | state`), appended to the system instruction each turn. |
@@ -59,8 +59,8 @@ All integration files are in `custom_components/gemini_mcp_assistant/`.
    5. Feeds `_run_steps(...)` to `chat_log.async_add_delta_content_stream(agent_id, …)`. Each step:
       1. Yields `{"role": "assistant"}` to start a new assistant message, then streams one request with `generate_content_stream`.
       2. Yields each text part as `{"content": …}` as it arrives, and each function call as `{"tool_calls": [ToolInput(…, external=True)]}`. Every part is also kept as-is (with its thought signature, which Gemini 3 needs back) in the turn's own `contents`.
-      3. If there were no function calls, the turn ends. Otherwise all calls run in parallel on the MCP session (`_async_call_tool`, 60 s timeout each). A failing call becomes `{"error": …}` for the model; a `401` ends the turn. Results become `{"result": text, "structured_content": …}`.
-      4. Yields each result as `{"role": "tool_result", …}`, and appends the matching `FunctionResponse` parts to `contents`. Before the last allowed step, a text part tells the model it must answer now.
+      3. If there were no function calls, the turn ends. Otherwise all calls run in parallel on the MCP session (`_async_call_tool`, 60 s timeout each). A failing call becomes `{"error": …}` for the model; a `401` ends the turn. Results become `{"result": text, "structured_content": …}` (`_convert_tool_result`). Images (MCP image content, or image blobs in embedded resources) are decoded and passed to Gemini as image data: as `FunctionResponse.parts` on Gemini 3+, and as separate `inline_data` parts after the function responses on Gemini 2.x, which does not take images inside a function response. The text keeps a placeholder for each image.
+      4. Yields each result as `{"role": "tool_result", …}` (with `result=llm.ToolResult(data, error)` on Home Assistant 2026.10+, the plain `tool_result` object before; images are not stored in the chat log), and appends the matching `FunctionResponse` parts to `contents`. Before the last allowed step, a text part tells the model it must answer now.
       5. Logs the step at debug level (Gemini time, time to first text, tokens, tools).
    6. **Step limit.** The last allowed step is sent with `FunctionCallingConfig(mode=NONE)`, so the model has to answer from what it has, and a warning is logged. If it still gives no text, the reply is "Sorry, I couldn't finish that within N steps…". A step that ends with neither text nor tool calls for a reason other than `STOP` raises an error with the finish reason.
    7. If a `400` says the thinking level is unsupported (seen on the first chunk, since the request is sent when the stream is first read), `_raise_thinking_level` moves to the next level up, keeps it for later turns, and retries that step.
@@ -157,5 +157,5 @@ A model counts as 2.x when its ID (without `models/`) starts with `gemini-2`.
 ## Extending
 
 - **Keep a long-lived MCP session.** Move the session from `_async_generate` into setup and keep it for the entry's lifetime. The code notes nothing else depends on it being per turn.
-- **Tests.** There are none yet. `gemini_safe_schema`, `_thinking_config`, `_chat_log_to_genai_contents`, `_tool_result_to_json`, `clamp_max_steps`, `is_unauthorized` and the discovery helpers are pure or near-pure and are good places to start. `_run_steps` can be driven with a fake Gemini stream and a fake MCP session against a real `ChatLog`.
+- **Tests.** There are none yet. `gemini_safe_schema`, `_thinking_config`, `_chat_log_to_genai_contents`, `_convert_tool_result`, `clamp_max_steps`, `is_unauthorized` and the discovery helpers are pure or near-pure and are good places to start. `_run_steps` can be driven with a fake Gemini stream and a fake MCP session against a real `ChatLog`.
 - **Replay earlier tool calls.** Store the Gemini parts (with thought signatures) in `AssistantContent.native` and convert them back in `_chat_log_to_genai_contents`, as the built-in Google integration does.

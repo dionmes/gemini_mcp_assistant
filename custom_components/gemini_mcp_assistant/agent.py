@@ -21,6 +21,8 @@ still decide what is reachable. Tool calls are recorded in the ChatLog as
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 import logging
@@ -72,6 +74,9 @@ GEMINI_HTTP_OPTIONS = genai_types.HttpOptions(
 # One MCP tool call may take at most this long; after that the model gets an
 # error result for it and the turn goes on.
 TOOL_TIMEOUT_SECONDS = 60.0
+
+# MCP content with these MIME types is passed to Gemini as image data.
+MEDIA_MIME_PREFIXES = ("image/",)
 
 # Turns slower than this log where their time went at WARNING, so slow replies
 # can be diagnosed from the Home Assistant log; faster ones log at DEBUG.
@@ -152,6 +157,9 @@ class GeminiMcpAgent:
         self._max_steps = clamp_max_steps(max_steps)
         self._thinking_level = thinking_level
         self._thinking_config = _thinking_config(model, thinking_level)
+        # Images in function responses need Gemini 3+; 2.x gets them as
+        # separate image parts next to the function responses.
+        self._multimodal_function_responses = not _is_gemini_2(model)
 
     async def async_generate(
         self,
@@ -340,20 +348,33 @@ class GeminiMcpAgent:
             step.tools_seconds = time.monotonic() - tools_started
 
             response_parts: list[genai_types.Part] = []
+            media_parts: list[genai_types.Part] = []
             for (call, tool_input), result in zip(calls, results, strict=True):
-                yield {
-                    "role": "tool_result",
-                    "tool_call_id": tool_input.id,
-                    "tool_name": tool_input.tool_name,
-                    "tool_result": result,
-                }
-                response_parts.append(
-                    genai_types.Part(
-                        function_response=genai_types.FunctionResponse(
-                            id=call.id, name=call.name, response=result
-                        )
-                    )
+                yield _tool_result_delta(tool_input, result.response)
+                function_response = genai_types.FunctionResponse(
+                    id=call.id, name=call.name, response=result.response
                 )
+                if result.media:
+                    if self._multimodal_function_responses:
+                        # Gemini 3+: images go inside the function response.
+                        function_response.parts = [
+                            genai_types.FunctionResponsePart(
+                                inline_data=genai_types.FunctionResponseBlob(
+                                    mime_type=mime_type, data=data
+                                )
+                            )
+                            for mime_type, data in result.media
+                        ]
+                    else:
+                        # Older models: send them as image parts of the same message.
+                        media_parts.extend(
+                            genai_types.Part(
+                                inline_data=genai_types.Blob(mime_type=mime_type, data=data)
+                            )
+                            for mime_type, data in result.media
+                        )
+                response_parts.append(genai_types.Part(function_response=function_response))
+            response_parts.extend(media_parts)
             if number + 1 == self._max_steps:
                 response_parts.append(genai_types.Part(text=LAST_STEP_NOTE))
             contents.append(genai_types.Content(role="user", parts=response_parts))
@@ -390,8 +411,8 @@ class GeminiMcpAgent:
 
     async def _async_call_tool(
         self, session: GeminiSafeClientSession, tool_input: llm.ToolInput
-    ) -> dict[str, Any]:
-        """Call one MCP tool and return its result as a JSON object for Gemini.
+    ) -> _ToolOutcome:
+        """Call one MCP tool and return its result for Gemini.
 
         Failures become an error result the model can read, except a refused
         sign-in, which ends the turn (and starts reauth).
@@ -407,8 +428,8 @@ class GeminiMcpAgent:
                 raise
             err = _single_leaf(err)
             _LOGGER.warning("Tool %s failed: %r", tool_input.tool_name, err)
-            return {"error": f"{type(err).__name__}: {err}"}
-        return _tool_result_to_json(result)
+            return _ToolOutcome({"error": f"{type(err).__name__}: {err}"})
+        return _convert_tool_result(result)
 
     def _raise_thinking_level(self, err: genai_errors.ClientError) -> bool:
         """Step up to the next thinking level if `err` rejected the current one.
@@ -460,22 +481,86 @@ def _function_tools(mcp_tools: list[Any]) -> list[genai_types.Tool] | None:
     return [genai_types.Tool(function_declarations=declarations)]
 
 
-def _tool_result_to_json(result: Any) -> dict[str, Any]:
-    """Turn an MCP CallToolResult into the JSON object Gemini gets back."""
+@dataclass
+class _ToolOutcome:
+    """One tool call's result: the JSON object for Gemini, plus any images."""
+
+    response: dict[str, Any]
+    # (mime type, raw bytes) of each image the tool returned.
+    media: list[tuple[str, bytes]] = field(default_factory=list)
+
+
+def _is_gemini_2(model: str) -> bool:
+    return model.removeprefix("models/").startswith("gemini-2")
+
+
+def _media_item(item: Any) -> tuple[str, bytes] | None:
+    """(mime type, bytes) of an MCP image content item or image blob resource."""
+    source = item
+    if getattr(item, "type", None) == "resource":
+        source = getattr(item, "resource", None)
+        data = getattr(source, "blob", None)
+    elif getattr(item, "type", None) == "image":
+        data = getattr(item, "data", None)
+    else:
+        return None
+    mime_type = getattr(source, "mime_type", None) or ""
+    if not data or not mime_type.startswith(MEDIA_MIME_PREFIXES):
+        return None
+    try:
+        return mime_type, base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        _LOGGER.warning("Tool returned %s content that is not valid base64", mime_type)
+        return None
+
+
+def _convert_tool_result(result: Any) -> _ToolOutcome:
+    """Turn an MCP CallToolResult into Gemini's JSON object and image data.
+
+    Images (MCP image content, or image blobs in embedded resources) are
+    passed to Gemini as image data; the text names each one in its place.
+    Other non-text content is noted as omitted.
+    """
     texts: list[str] = []
+    media: list[tuple[str, bytes]] = []
     for item in getattr(result, "content", None) or []:
         text = getattr(item, "text", None)
-        texts.append(
-            text if text is not None else f"[{getattr(item, 'type', 'non-text')} content omitted]"
-        )
+        if text is not None:
+            texts.append(text)
+        elif (image := _media_item(item)) is not None:
+            media.append(image)
+            texts.append(f"[{image[0]} image {len(media)}, {max(1, len(image[1]) // 1024)} KB, attached]")
+        else:
+            texts.append(f"[{getattr(item, 'type', 'non-text')} content omitted]")
     text = "\n".join(texts)
     if getattr(result, "is_error", False):
-        return {"error": text or "The tool call failed"}
+        return _ToolOutcome({"error": text or "The tool call failed"}, media)
     response: dict[str, Any] = {"result": text}
     structured = getattr(result, "structured_content", None)
     if structured is not None:
         response["structured_content"] = structured
-    return response
+    return _ToolOutcome(response, media)
+
+
+def _tool_result_delta(
+    tool_input: llm.ToolInput, response: dict[str, Any]
+) -> ha_conversation.ToolResultContentDeltaDict:
+    """The ChatLog delta for one tool result (images are not stored there).
+
+    Home Assistant 2026.10+ takes an llm.ToolResult under "result"; the plain
+    "tool_result" object is deprecated there (removed in 2027.11) but is all
+    older releases understand.
+    """
+    delta: dict[str, Any] = {
+        "role": "tool_result",
+        "tool_call_id": tool_input.id,
+        "tool_name": tool_input.tool_name,
+    }
+    if (tool_result_cls := getattr(llm, "ToolResult", None)) is not None:
+        delta["result"] = tool_result_cls(data=response, error="error" in response)
+    else:
+        delta["tool_result"] = response
+    return delta  # type: ignore[return-value]
 
 
 def _usage_text(usage: genai_types.GenerateContentResponseUsageMetadata | None) -> str:
@@ -647,7 +732,7 @@ def _thinking_config(
     """
     if thinking_level == THINKING_LEVEL_DEFAULT:
         return None
-    if model.removeprefix("models/").startswith("gemini-2"):
+    if _is_gemini_2(model):
         return genai_types.ThinkingConfig(
             thinking_budget=THINKING_LEVEL_TO_BUDGET[thinking_level]
         )
