@@ -7,9 +7,6 @@ CONF_GEMINI_MODEL = "gemini_model"
 CONF_MCP_URL = "mcp_url"
 CONF_MAX_TOOL_ITERATIONS = "max_tool_iterations"
 CONF_THINKING_LEVEL = "thinking_level"
-# More MCP servers whose tools the assistant may use, without a sign-in (for
-# example a Brave Search MCP server for web search). A list of URLs.
-CONF_EXTRA_MCP_URLS = "extra_mcp_urls"
 
 # MCP sign-in (OAuth), written by the config flow from the server's discovery
 # metadata and its dynamic client registration. "auth_implementation" and

@@ -41,7 +41,6 @@ from .const import (
     CONF_AUTHORIZE_URL,
     CONF_CLIENT_ID,
     CONF_CLIENT_SECRET,
-    CONF_EXTRA_MCP_URLS,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
     CONF_MAX_TOOL_ITERATIONS,
@@ -80,13 +79,6 @@ _UNSUITABLE_MODEL_MARKERS = (
     "robotics",
     "computer-use",
 )
-
-EXTRA_SERVER_FIELDS = {
-    # Optional MCP servers used without a sign-in, e.g. Brave Search.
-    vol.Optional(CONF_EXTRA_MCP_URLS, default=[]): TextSelector(
-        TextSelectorConfig(type=TextSelectorType.URL, multiple=True)
-    ),
-}
 
 TUNING_FIELDS = {
     # The agent's step limit (Gemini requests per turn).
@@ -128,41 +120,14 @@ def _user_schema(models: list[SelectOptionDict]) -> vol.Schema:
             vol.Required(CONF_MCP_URL): TextSelector(
                 TextSelectorConfig(type=TextSelectorType.URL)
             ),
-            **EXTRA_SERVER_FIELDS,
             **TUNING_FIELDS,
         }
     )
 
 
 def _reconfigure_schema(models: list[SelectOptionDict]) -> vol.Schema:
-    # Changing the MCP server means a new sign-in, so reconfigure leaves it
-    # alone; the extra servers need none, so they can change here.
-    return vol.Schema({**_gemini_fields(models), **EXTRA_SERVER_FIELDS, **TUNING_FIELDS})
-
-
-def _clean_extra_urls(urls: Any, main_url: str | None) -> list[str]:
-    """The extra MCP server URLs without blanks, repeats or the main server."""
-    if isinstance(urls, str):
-        urls = [urls]
-    cleaned: list[str] = []
-    for url in urls or []:
-        url = str(url).strip()
-        if url and url != main_url and url not in cleaned:
-            cleaned.append(url)
-    return cleaned
-
-
-async def _async_check_extra_servers(urls: list[str]) -> dict[str, str]:
-    """Connect to each extra MCP server; return form errors for any that fail."""
-    for url in urls:
-        try:
-            await oauth.async_validate(url, None)
-        except oauth.InvalidAuth:
-            _LOGGER.info("Extra MCP server %s asks for a sign-in", url)
-            return {CONF_EXTRA_MCP_URLS: "extra_server_auth"}
-        except oauth.CannotConnect:
-            return {CONF_EXTRA_MCP_URLS: "extra_server_cannot_connect"}
-    return {}
+    # Changing the MCP server means a new sign-in, so reconfigure leaves it alone.
+    return vol.Schema({**_gemini_fields(models), **TUNING_FIELDS})
 
 
 async def async_list_models(hass: HomeAssistant, api_key: str) -> list[SelectOptionDict]:
@@ -272,11 +237,6 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
 
         if user_input is not None:
             self._data = dict(user_input)
-            self._data[CONF_EXTRA_MCP_URLS] = _clean_extra_urls(
-                user_input.get(CONF_EXTRA_MCP_URLS), user_input[CONF_MCP_URL]
-            )
-            errors = await _async_check_extra_servers(self._data[CONF_EXTRA_MCP_URLS])
-        if user_input is not None and not errors:
             try:
                 challenge = await oauth.async_auth_challenge(user_input[CONF_MCP_URL])
                 if challenge is not None:
@@ -418,27 +378,17 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         """Edit the Gemini settings; the entry is reloaded to apply them."""
         entry = self._get_reconfigure_entry()
 
-        errors: dict[str, str] = {}
-
         if user_input is not None:
-            user_input = dict(user_input)
-            user_input[CONF_EXTRA_MCP_URLS] = _clean_extra_urls(
-                user_input.get(CONF_EXTRA_MCP_URLS), entry.data[CONF_MCP_URL]
-            )
-            errors = await _async_check_extra_servers(user_input[CONF_EXTRA_MCP_URLS])
-            if not errors:
-                return self.async_update_reload_and_abort(entry, data_updates=user_input)
+            return self.async_update_reload_and_abort(entry, data_updates=user_input)
 
-        values = user_input if user_input is not None else entry.data
         models = await self._async_model_options(
-            values.get(CONF_GEMINI_API_KEY),
-            values.get(CONF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL),
+            entry.data.get(CONF_GEMINI_API_KEY),
+            entry.data.get(CONF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL),
         )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
-                _reconfigure_schema(models), values
+                _reconfigure_schema(models), entry.data
             ),
-            errors=errors,
             description_placeholders={"mcp_url": entry.data[CONF_MCP_URL]},
         )

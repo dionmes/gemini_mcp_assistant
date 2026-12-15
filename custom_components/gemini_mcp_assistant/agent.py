@@ -15,10 +15,7 @@ The agent runs its own tool loop, one "step" per Gemini request:
 Conversation history and task instructions come from the ChatLog that Home
 Assistant keeps per conversation_id. Tools come from an MCP session, normally
 Home Assistant's own MCP Server integration, so HA's exposed-entity settings
-still decide what is reachable. Optional extra MCP servers (for example Brave
-Search for web search) add their tools to the same list; each tool call goes
-to the server that offered the tool. An extra server that cannot be reached
-is left out of that turn rather than failing it. Tool calls are recorded in the ChatLog as
+still decide what is reachable. Tool calls are recorded in the ChatLog as
 "external" calls: this agent runs them over MCP, not HA's llm_api.
 """
 from __future__ import annotations
@@ -26,8 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 import logging
 import time
@@ -78,12 +74,6 @@ GEMINI_HTTP_OPTIONS = genai_types.HttpOptions(
 # One MCP tool call may take at most this long; after that the model gets an
 # error result for it and the turn goes on.
 TOOL_TIMEOUT_SECONDS = 60.0
-
-# An extra MCP server gets this long to connect and list its tools; after
-# that the turn goes on without it. One that failed is not tried again for
-# EXTRA_SERVER_RETRY_SECONDS, so a server that is down does not slow every reply.
-EXTRA_SERVER_TIMEOUT_SECONDS = 5.0
-EXTRA_SERVER_RETRY_SECONDS = 120.0
 
 # MCP content with these MIME types is passed to Gemini as image data.
 MEDIA_MIME_PREFIXES = ("image/",)
@@ -156,15 +146,10 @@ class GeminiMcpAgent:
         thinking_level: str = THINKING_LEVEL_DEFAULT,
         on_unauthorized: Callable[[], Any] | None = None,
         context_provider: Callable[[], str | None] | None = None,
-        extra_mcp_urls: Sequence[str] = (),
     ) -> None:
         self._client = genai.Client(api_key=api_key, http_options=GEMINI_HTTP_OPTIONS)
         self._model = model
         self._mcp_url = mcp_url
-        # Extra MCP servers used without a sign-in, e.g. Brave Search.
-        self._extra_mcp_urls = list(extra_mcp_urls)
-        # URL -> time.monotonic() before which a failed extra server is skipped.
-        self._extra_down_until: dict[str, float] = {}
         self._token_provider = token_provider
         self._on_unauthorized = on_unauthorized
         # Returns extra instructions built fresh each turn (the entity overview).
@@ -238,57 +223,46 @@ class GeminiMcpAgent:
         if self._context_provider is not None and (context := self._context_provider()):
             system_instruction = f"{system_instruction}\n\n{context}"
 
-        # Fresh MCP sessions per turn keep this simple and stateless. If
-        # per-turn connection overhead becomes a problem, move the sessions
-        # into __init__ / async_setup_entry and keep them open for the entry's
-        # lifetime instead -- nothing else here depends on the sessions being
+        # A fresh MCP session per turn keeps this simple and stateless. If
+        # per-turn connection overhead becomes a problem, move this session
+        # into __init__ / async_setup_entry and keep it open for the entry's
+        # lifetime instead -- nothing else here depends on the session being
         # short-lived.
         stats = _TurnStats(max_steps=self._max_steps)
-        async with AsyncExitStack() as stack:
-            http_client = await stack.enter_async_context(mcp_http_client(headers))
-            read, write = await stack.enter_async_context(
-                streamable_http_client(self._mcp_url, http_client=http_client)
-            )
-            session = await stack.enter_async_context(GeminiSafeClientSession(read, write))
-            await session.initialize()
-            tools = list((await session.list_tools()).tools)
-            routes = _ToolRoutes(session)
-            routes.add(session, tools)
-            for url in self._extra_mcp_urls:
-                if time.monotonic() < self._extra_down_until.get(url, 0.0):
-                    continue
-                if (extra := await _async_open_extra_server(stack, url)) is None:
-                    self._extra_down_until[url] = (
-                        time.monotonic() + EXTRA_SERVER_RETRY_SECONDS
-                    )
-                    continue
-                self._extra_down_until.pop(url, None)
-                extra_session, extra_tools = extra
-                tools.extend(routes.add(extra_session, extra_tools, url))
-            stats.connected = time.monotonic()
+        async with (
+            mcp_http_client(headers) as http_client,
+            streamable_http_client(self._mcp_url, http_client=http_client) as (
+                read,
+                write,
+            ),
+        ):
+            async with GeminiSafeClientSession(read, write) as session:
+                await session.initialize()
+                tools = (await session.list_tools()).tools
+                stats.connected = time.monotonic()
 
-            config = genai_types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=_function_tools(tools),
-                # This agent runs the tool loop itself.
-                automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(
-                    disable=True
-                ),
-            )
-            if response_schema is not None:
-                config.response_mime_type = "application/json"
-                config.response_json_schema = response_schema
+                config = genai_types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    tools=_function_tools(tools),
+                    # This agent runs the tool loop itself.
+                    automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(
+                        disable=True
+                    ),
+                )
+                if response_schema is not None:
+                    config.response_mime_type = "application/json"
+                    config.response_json_schema = response_schema
 
-            async for _content in chat_log.async_add_delta_content_stream(
-                agent_id, self._run_steps(routes, contents, config, stats)
-            ):
-                pass
+                async for _content in chat_log.async_add_delta_content_stream(
+                    agent_id, self._run_steps(session, contents, config, stats)
+                ):
+                    pass
 
-        _log_turn_stats(stats, routes.tool_timings())
+        _log_turn_stats(stats, session.tool_timings)
 
     async def _run_steps(
         self,
-        routes: _ToolRoutes,
+        session: GeminiSafeClientSession,
         contents: list[genai_types.Content],
         config: genai_types.GenerateContentConfig,
         stats: _TurnStats,
@@ -369,7 +343,7 @@ class GeminiMcpAgent:
 
             tools_started = time.monotonic()
             results = await asyncio.gather(
-                *(self._async_call_tool(routes, tool_input) for _, tool_input in calls)
+                *(self._async_call_tool(session, tool_input) for _, tool_input in calls)
             )
             step.tools_seconds = time.monotonic() - tools_started
 
@@ -436,16 +410,13 @@ class GeminiMcpAgent:
             return
 
     async def _async_call_tool(
-        self, routes: _ToolRoutes, tool_input: llm.ToolInput
+        self, session: GeminiSafeClientSession, tool_input: llm.ToolInput
     ) -> _ToolOutcome:
-        """Call one MCP tool, on the server that offered it, and return its result.
+        """Call one MCP tool and return its result for Gemini.
 
         Failures become an error result the model can read, except a refused
-        sign-in on the main MCP server, which ends the turn (and starts reauth).
+        sign-in, which ends the turn (and starts reauth).
         """
-        session = routes.session_for(tool_input.tool_name)
-        if session is None:
-            return _ToolOutcome({"error": f"Unknown tool: {tool_input.tool_name}"})
         try:
             result = await session.call_tool(
                 tool_input.tool_name,
@@ -453,7 +424,7 @@ class GeminiMcpAgent:
                 read_timeout_seconds=TOOL_TIMEOUT_SECONDS,
             )
         except Exception as err:
-            if session is routes.main and is_unauthorized(err):
+            if is_unauthorized(err):
                 raise
             err = _single_leaf(err)
             _LOGGER.warning("Tool %s failed: %r", tool_input.tool_name, err)
@@ -486,79 +457,6 @@ class GeminiMcpAgent:
         self._thinking_level = new_level
         self._thinking_config = _thinking_config(self._model, new_level)
         return True
-
-
-class _ToolRoutes:
-    """Which MCP session offers each tool, for one turn.
-
-    The main server's tools come first; a tool name an extra server repeats is
-    left out (with a warning), since Gemini needs unique function names.
-    """
-
-    def __init__(self, main: GeminiSafeClientSession) -> None:
-        self.main = main
-        self._sessions: list[GeminiSafeClientSession] = []
-        self._by_name: dict[str, GeminiSafeClientSession] = {}
-
-    def add(
-        self, session: GeminiSafeClientSession, tools: list[Any], url: str | None = None
-    ) -> list[Any]:
-        """Route `tools` to `session`; return the ones that were added."""
-        self._sessions.append(session)
-        added = []
-        for tool in tools:
-            if tool.name in self._by_name:
-                _LOGGER.warning(
-                    "MCP server %s offers tool %s, which another server already "
-                    "offers; leaving this one out",
-                    url,
-                    tool.name,
-                )
-                continue
-            self._by_name[tool.name] = session
-            added.append(tool)
-        return added
-
-    def session_for(self, tool_name: str) -> GeminiSafeClientSession | None:
-        return self._by_name.get(tool_name)
-
-    def tool_timings(self) -> list[tuple[str, float, int]]:
-        return [timing for session in self._sessions for timing in session.tool_timings]
-
-
-async def _async_open_extra_server(
-    stack: AsyncExitStack, url: str
-) -> tuple[GeminiSafeClientSession, list[Any]] | None:
-    """Connect to an extra MCP server (no sign-in) and list its tools.
-
-    On success the connection is added to `stack`, to close with the turn. On
-    failure the server is logged and skipped: None.
-    """
-    try:
-        async with AsyncExitStack() as server_stack:
-            http_client = await server_stack.enter_async_context(mcp_http_client())
-            read, write = await server_stack.enter_async_context(
-                streamable_http_client(url, http_client=http_client)
-            )
-            session = await server_stack.enter_async_context(
-                GeminiSafeClientSession(
-                    read, write, read_timeout_seconds=EXTRA_SERVER_TIMEOUT_SECONDS
-                )
-            )
-            await session.initialize()
-            tools = list((await session.list_tools()).tools)
-            # Connected: keep it open until the turn ends.
-            stack.push_async_exit(server_stack.pop_all())
-            return session, tools
-    except Exception as err:  # noqa: BLE001 -- a broken extra server must not fail the turn
-        _LOGGER.warning(
-            "Extra MCP server %s is not available, continuing without its tools "
-            "(trying again in %.0f s): %r",
-            url,
-            EXTRA_SERVER_RETRY_SECONDS,
-            _single_leaf(err),
-        )
-        return None
 
 
 def _tool_input(call: genai_types.FunctionCall) -> llm.ToolInput:
