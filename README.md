@@ -19,8 +19,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is put togethe
 - **Its own agent loop.** The MCP server's tools are declared to Gemini as functions. Each step is one Gemini request: when the model asks for tools, the integration calls them on the MCP session (several at once when the model asks for several), sends the results back, and repeats until the model answers.
 - **Streams the reply as it happens.** Text, tool calls and tool results go into Home Assistant's chat log as they arrive (the same `ChatLog` streaming the built-in Google Gemini integration uses), so Assist shows progress during a turn and a voice pipeline can start speaking before the turn is done.
 - **Any streamable-HTTP MCP server.** Works with or without authentication.
-- **Web search with Brave Search, built in.** With a Brave Search API key, the assistant can search the web and the news (`brave_web_search`, `brave_news_search`). The Brave Search API is called directly; no extra server is needed.
-- **Extra MCP servers.** Besides the main server, you can list more MCP servers (used without sign-in) whose tools the assistant may also use. Each tool call goes to the server that offered the tool. An extra server that is down is skipped for that reply (and not tried again for 2 minutes), so it never breaks the assistant.
+- **Extra MCP servers, such as Brave Search.** Besides the main server, you can list more MCP servers (used without sign-in) whose tools the assistant may also use, for example a Brave Search MCP server for web search. Each tool call goes to the server that offered the tool. An extra server that is down is skipped for that reply (and not tried again for 2 minutes), so it never breaks the assistant.
 - **OAuth sign-in done for you.** When the MCP server answers `401`, the setup flow follows the MCP authorization spec: protected resource metadata (RFC 9728), authorization server discovery (RFC 8414 / OpenID Connect), dynamic client registration (RFC 7591), and authorization code + PKCE. Tokens are refreshed automatically and Home Assistant asks you to sign in again if they are revoked.
 - **Thinking level control.** `default`, `minimal`, `low`, `medium`, `high`. Mapped to `thinking_level` on Gemini 3+ and to a token `thinking_budget` on Gemini 2.x. If a model rejects a level, the integration steps up to the next one and remembers it.
 - **Images from tools reach the model.** When an MCP tool returns an image (for example a camera snapshot), Gemini gets the image itself, not just a note that there was one: inside the function response on Gemini 3+, and as an image part next to it on Gemini 2.x. The chat log records only the text, with a placeholder per image.
@@ -69,8 +68,7 @@ Go to **Settings > Devices & services > Add integration > Gemini MCP Assistant**
 | Gemini API key | yes | | From Google AI Studio. Stored in the config entry. |
 | Gemini model | no | `gemini-2.5-pro` | Dropdown. On reconfigure (or after a failed first submit) it lists the chat models your API key can use, from the Gemini models API; on first setup it shows a short built-in list. You can also type any Gemini model ID. |
 | MCP server URL | yes | | Streamable-HTTP endpoint, for example `https://home.example.com/api/mcp`. |
-| Brave Search API key | no | | Turns on built-in web and news search. See [Web search with Brave Search](#web-search-with-brave-search). Checked with one search when you submit. |
-| Extra MCP servers | no | | Streamable-HTTP URLs of more MCP servers to use, without sign-in. Each one is connected to when you submit. |
+| Extra MCP servers | no | | Streamable-HTTP URLs of more MCP servers to use, without sign-in. See [Web search with Brave Search](#web-search-with-brave-search). Each one is connected to when you submit. |
 | Step limit per reply | no | `10` | 2 to 50. How many Gemini requests one reply may use. Each step can call tools; the last allowed step has to answer, so 2 allows one round of tool calls. Entries from before 0.8.0 keep their value, moved into the 2-50 range. |
 | Thinking level | no | `default` | `default` sends no thinking config and leaves it to the model. |
 
@@ -84,16 +82,20 @@ The OAuth redirect uses Home Assistant's standard redirect address (`async_get_r
 
 ### Reconfigure
 
-**Reconfigure** on the entry lets you change the API key, model, Brave Search API key, extra MCP servers, step limit and thinking level. The main MCP server URL cannot be changed there, because a new server means a new sign-in. Remove the entry and add it again instead.
+**Reconfigure** on the entry lets you change the API key, model, extra MCP servers, step limit and thinking level. The main MCP server URL cannot be changed there, because a new server means a new sign-in. Remove the entry and add it again instead.
 
 ### Web search with Brave Search
 
-Enter a [Brave Search API key](https://api-dashboard.search.brave.com/app/keys) under **Brave Search API key** (on setup, or with Reconfigure) and the assistant gets two built-in tools:
+The [Brave Search MCP server](https://github.com/brave/brave-search-mcp-server) gives the assistant web, news, image, video and local search (`brave_web_search`, `brave_news_search`, and so on). Brave does not host it, so run it yourself where Home Assistant can reach it, for example with Docker on another machine on your network:
 
-- `brave_web_search`: web search, for facts, opening hours, prices, sports results and anything else that needs current information.
-- `brave_news_search`: recent news articles.
+```sh
+docker run -d --name brave-search-mcp --restart unless-stopped -p 8080:8080 \
+  -e BRAVE_API_KEY=your-brave-api-key \
+  -e BRAVE_MCP_TRANSPORT=http -e BRAVE_MCP_HOST=0.0.0.0 \
+  mcp/brave-search
+```
 
-They call the Brave Search API directly from Home Assistant, so nothing else has to run. The key is checked with one small search when you save it. Results are trimmed to title, URL, snippet and age to keep Gemini's prompt small. Clear the field to turn web search off.
+Get the API key from the [Brave Search API dashboard](https://api-dashboard.search.brave.com/app/keys). Then add `http://<that machine>:8080/mcp` under **Extra MCP servers** (Reconfigure on an existing entry). The Brave server's HTTP endpoint has no authentication, so keep it on your local network. To offer the model fewer tools, set `BRAVE_MCP_ENABLED_TOOLS`, for example `"brave_web_search brave_news_search"`.
 
 ### Re-authentication
 

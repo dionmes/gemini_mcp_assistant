@@ -10,9 +10,6 @@ CONF_THINKING_LEVEL = "thinking_level"
 # More MCP servers whose tools the assistant may use, without a sign-in (for
 # example a Brave Search MCP server for web search). A list of URLs.
 CONF_EXTRA_MCP_URLS = "extra_mcp_urls"
-# Brave Search API key; when set, built-in web and news search tools are
-# offered to the model (see brave.py).
-CONF_BRAVE_API_KEY = "brave_api_key"
 
 # MCP sign-in (OAuth), written by the config flow from the server's discovery
 # metadata and its dynamic client registration. "auth_implementation" and
