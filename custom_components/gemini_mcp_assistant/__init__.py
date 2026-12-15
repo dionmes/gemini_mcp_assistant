@@ -20,10 +20,12 @@ from .const import (
     CONF_AUTH_IMPLEMENTATION,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
+    CONF_GOOGLE_SEARCH,
     CONF_MAX_TOOL_ITERATIONS,
     CONF_MCP_URL,
     CONF_THINKING_LEVEL,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GOOGLE_SEARCH,
     DEFAULT_MAX_TOOL_ITERATIONS,
     DEFAULT_THINKING_LEVEL,
     DOMAIN,
@@ -79,6 +81,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 CONF_MAX_TOOL_ITERATIONS, DEFAULT_MAX_TOOL_ITERATIONS
             ),
             thinking_level=entry.data.get(CONF_THINKING_LEVEL, DEFAULT_THINKING_LEVEL),
+            google_search=entry.data.get(CONF_GOOGLE_SEARCH, DEFAULT_GOOGLE_SEARCH),
         )
     )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = agent

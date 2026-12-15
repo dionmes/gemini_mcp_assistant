@@ -37,7 +37,7 @@ All integration files are in `custom_components/gemini_mcp_assistant/`.
 
 | File | Role |
 |---|---|
-| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.51.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.8.1`, code owner `@dionmes`. |
+| `manifest.json` | Integration metadata: domain `gemini_mcp_assistant`, `config_flow: true`, requirements `google-genai>=1.68.0`, `mcp>=2.3.0` and `httpx2>=2.10.0` (used directly by `oauth.py`), version `0.9.0`, code owner `@dionmes`. |
 | `const.py` | Config keys, defaults (`gemini-2.5-pro`, step limit 10 within 2-50, `default` thinking), thinking levels and their 2.x token budgets, the default system prompt. |
 | `__init__.py` | Entry setup and unload. Builds the token provider (if signed in), builds one `GeminiMcpAgent` (with the entity overview as its context provider) in the executor, stores it in `hass.data[DOMAIN][entry_id]`, and forwards to the `conversation` and `ai_task` platforms. `async_migrate_entry` moves entries to config version 1.2 (step limit clamped to 2-50). |
 | `context.py` | `async_entity_overview`: one line per entity exposed to Assist (`entity_id | name | area | state`), appended to the system instruction each turn. |
@@ -63,9 +63,10 @@ All integration files are in `custom_components/gemini_mcp_assistant/`.
       4. Yields each result as `{"role": "tool_result", …}` (with `result=llm.ToolResult(data, error)` on Home Assistant 2026.10+, the plain `tool_result` object before; images are not stored in the chat log), and appends the matching `FunctionResponse` parts to `contents`. Before the last allowed step, a text part tells the model it must answer now.
       5. Logs the step at debug level (Gemini time, time to first text, tokens, tools).
    6. **Step limit.** The last allowed step is sent with `FunctionCallingConfig(mode=NONE)`, so the model has to answer from what it has, and a warning is logged. If it still gives no text, the reply is "Sorry, I couldn't finish that within N steps…". A step that ends with neither text nor tool calls for a reason other than `STOP` raises an error with the finish reason.
-   7. If a `400` says the thinking level is unsupported (seen on the first chunk, since the request is sent when the stream is first read), `_raise_thinking_level` moves to the next level up, keeps it for later turns, and retries that step.
-   8. Closes the MCP session and logs turn stats: at WARNING when the turn took 8 s or more, else at debug.
-   9. Returns the text of the last `AssistantContent` in the chat log. Everything, including intermediate text and tool exchanges, is already in the chat log. When a turn fails part-way, what was streamed so far stays there.
+   7. **Google Search.** When it is on (and the model is not Gemini 2.x), `_async_stream` adds `Tool(google_search=GoogleSearch())` to every request and sets `ToolConfig.include_server_side_tool_invocations=True`, which Gemini needs to mix its own tools with function calling. Gemini runs the search itself and streams `tool_call`/`tool_response` parts; they are kept with the step's other parts and sent back as-is, like thought signatures, and logged as step tool names. If the first chunk is a `400` that mentions search, tools or grounding, `_drop_google_search` turns it off for the agent's lifetime (warning) and retries.
+   8. If a `400` says the thinking level is unsupported (seen on the first chunk, since the request is sent when the stream is first read), `_raise_thinking_level` moves to the next level up, keeps it for later turns, and retries that step.
+   9. Closes the MCP session and logs turn stats: at WARNING when the turn took 8 s or more, else at debug.
+   10. Returns the text of the last `AssistantContent` in the chat log. Everything, including intermediate text and tool exchanges, is already in the chat log. When a turn fails part-way, what was streamed so far stays there.
 3. The entity puts the final text in an `IntentResponse` as speech and returns a `ConversationResult` with the same `conversation_id` and the chat log's `continue_conversation`.
 
 The AI Task path is the same from step 2. Before calling the agent, `ai_task.py` converts `task.structure` to JSON Schema with `probatio.to_openapi` (Home Assistant 2026.9+) or `voluptuous_openapi.convert` (older), using `llm.selector_serializer` so selectors become plain types. Without a structure, `GenDataTaskResult.data` is the reply text. With one, the reply is parsed with `json_loads` and `data` is the object. Invalid JSON raises a `HomeAssistantError` and logs the raw reply. The JSON is streamed into the task's chat log like any other reply; only the final step's text is parsed.
@@ -117,7 +118,7 @@ Errors map to form errors or abort reasons: `cannot_connect`, `invalid_auth`, `d
 
 | Key | Set by | Meaning |
 |---|---|---|
-| `gemini_api_key`, `gemini_model`, `mcp_url`, `max_tool_iterations`, `thinking_level` | user / reconfigure | Gemini and tuning settings, MCP endpoint. `max_tool_iterations` is the agent's step limit (Gemini requests per turn), 2-50; the key name is kept from earlier versions. |
+| `gemini_api_key`, `gemini_model`, `mcp_url`, `max_tool_iterations`, `thinking_level`, `google_search` | user / reconfigure | Gemini and tuning settings, MCP endpoint. `max_tool_iterations` is the agent's step limit (Gemini requests per turn), 2-50; the key name is kept from earlier versions. |
 | `auth_implementation`, `token` | Home Assistant's OAuth2 helpers | Which OAuth implementation to use and the current token (with refresh token). Present only when signed in. |
 | `authorize_url`, `token_url`, `resource`, `scope` | discovery | Where and for what to sign in. |
 | `client_id`, `client_secret`, `token_endpoint_auth_method`, `redirect_uri` | client registration | The registered OAuth client. `client_secret` only if the server issued one. |

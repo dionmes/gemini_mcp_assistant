@@ -23,6 +23,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -43,6 +44,7 @@ from .const import (
     CONF_CLIENT_SECRET,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
+    CONF_GOOGLE_SEARCH,
     CONF_MAX_TOOL_ITERATIONS,
     CONF_MCP_URL,
     CONF_REDIRECT_URI,
@@ -53,6 +55,7 @@ from .const import (
     CONF_TOKEN_AUTH_METHOD,
     CONF_TOKEN_URL,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GOOGLE_SEARCH,
     DEFAULT_MAX_TOOL_ITERATIONS,
     DEFAULT_THINKING_LEVEL,
     DOMAIN,
@@ -93,6 +96,8 @@ TUNING_FIELDS = {
     vol.Optional(CONF_THINKING_LEVEL, default=DEFAULT_THINKING_LEVEL): vol.In(
         THINKING_LEVELS
     ),
+    # Gemini's own Google Search, next to the MCP tools (Gemini 3+).
+    vol.Optional(CONF_GOOGLE_SEARCH, default=DEFAULT_GOOGLE_SEARCH): BooleanSelector(),
 }
 
 
