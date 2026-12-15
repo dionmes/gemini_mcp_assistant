@@ -8,6 +8,7 @@
           "gemini_api_key": "Gemini API key",
           "gemini_model": "Gemini model",
           "mcp_url": "MCP server URL",
+          "brave_api_key": "Brave Search API key",
           "extra_mcp_urls": "Extra MCP servers",
           "max_tool_iterations": "Step limit per reply (2-50)",
           "thinking_level": "Thinking level"
@@ -16,7 +17,8 @@
           "mcp_url": "For example https://home.example.com/api/mcp",
           "gemini_model": "Pick a model from the list, or type any Gemini model name. The list shows the models your API key can use once the key has been checked.",
           "max_tool_iterations": "How many Gemini requests one reply may use. Each step can call tools; the last step has to answer, so 2 allows one round of tool calls.",
-          "extra_mcp_urls": "Optional. More MCP servers whose tools the assistant may use, such as a Brave Search MCP server for web search (for example http://192.168.1.10:8080/mcp). They are used without signing in. A server that is down is skipped for that reply."
+          "extra_mcp_urls": "Optional. More MCP servers whose tools the assistant may use, such as a Brave Search MCP server for web search (for example http://192.168.1.10:8080/mcp). They are used without signing in. A server that is down is skipped for that reply.",
+          "brave_api_key": "Optional. With a Brave Search API key the assistant can search the web and the news. Get a key at https://api-dashboard.search.brave.com/app/keys."
         }
       },
       "reauth_confirm": {
@@ -25,10 +27,11 @@
       },
       "reconfigure": {
         "title": "Reconfigure Gemini MCP Assistant",
-        "description": "MCP server: {mcp_url}. To use a different main MCP server, remove this entry and add the integration again. Extra MCP servers can be changed here.",
+        "description": "MCP server: {mcp_url}. To use a different main MCP server, remove this entry and add the integration again. The Brave Search key and extra MCP servers can be changed here.",
         "data": {
           "gemini_api_key": "Gemini API key",
           "gemini_model": "Gemini model",
+          "brave_api_key": "Brave Search API key",
           "extra_mcp_urls": "Extra MCP servers",
           "max_tool_iterations": "Step limit per reply (2-50)",
           "thinking_level": "Thinking level"
@@ -36,7 +39,8 @@
         "data_description": {
           "gemini_model": "Pick a model your API key can use, or type any Gemini model name.",
           "max_tool_iterations": "How many Gemini requests one reply may use. Each step can call tools; the last step has to answer, so 2 allows one round of tool calls.",
-          "extra_mcp_urls": "Optional. More MCP servers whose tools the assistant may use, such as a Brave Search MCP server for web search (for example http://192.168.1.10:8080/mcp). They are used without signing in. A server that is down is skipped for that reply."
+          "extra_mcp_urls": "Optional. More MCP servers whose tools the assistant may use, such as a Brave Search MCP server for web search (for example http://192.168.1.10:8080/mcp). They are used without signing in. A server that is down is skipped for that reply.",
+          "brave_api_key": "Optional. With a Brave Search API key the assistant can search the web and the news. Get a key at https://api-dashboard.search.brave.com/app/keys."
         }
       }
     },
@@ -48,7 +52,9 @@
       "registration_failed": "The MCP server's sign-in server refused to register this integration. See the Home Assistant log for its answer.",
       "unknown": "Unexpected error. See the Home Assistant log.",
       "extra_server_cannot_connect": "Could not connect to one of the extra MCP servers. Check the URL (Brave Search's HTTP server listens on /mcp) and that it accepts connections from Home Assistant.",
-      "extra_server_auth": "One of the extra MCP servers asks for a sign-in. Extra servers must work without one."
+      "extra_server_auth": "One of the extra MCP servers asks for a sign-in. Extra servers must work without one.",
+      "brave_invalid_key": "Brave Search refused this API key.",
+      "brave_cannot_connect": "Could not check the Brave Search API key (Brave Search could not be reached or answered with an error). See the Home Assistant log."
     },
     "abort": {
       "cannot_connect": "Could not reach the MCP server or its sign-in server.",

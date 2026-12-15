@@ -18,7 +18,9 @@ Home Assistant's own MCP Server integration, so HA's exposed-entity settings
 still decide what is reachable. Optional extra MCP servers (for example Brave
 Search for web search) add their tools to the same list; each tool call goes
 to the server that offered the tool. An extra server that cannot be reached
-is left out of that turn rather than failing it. Tool calls are recorded in the ChatLog as
+is left out of that turn rather than failing it. With a Brave Search API key,
+built-in web and news search functions (brave.py) are offered as well; they
+call the Brave Search API directly, with no MCP server in between. Tool calls are recorded in the ChatLog as
 "external" calls: this agent runs them over MCP, not HA's llm_api.
 """
 from __future__ import annotations
@@ -53,6 +55,7 @@ from .const import (
     THINKING_LEVEL_TO_BUDGET,
     THINKING_LEVELS,
 )
+from . import brave
 from .oauth import is_unauthorized, mcp_http_client
 
 _LOGGER = logging.getLogger(__name__)
@@ -157,12 +160,15 @@ class GeminiMcpAgent:
         on_unauthorized: Callable[[], Any] | None = None,
         context_provider: Callable[[], str | None] | None = None,
         extra_mcp_urls: Sequence[str] = (),
+        brave_api_key: str | None = None,
     ) -> None:
         self._client = genai.Client(api_key=api_key, http_options=GEMINI_HTTP_OPTIONS)
         self._model = model
         self._mcp_url = mcp_url
         # Extra MCP servers used without a sign-in, e.g. Brave Search.
         self._extra_mcp_urls = list(extra_mcp_urls)
+        # Enables the built-in Brave Search tools.
+        self._brave_api_key = brave_api_key or None
         # URL -> time.monotonic() before which a failed extra server is skipped.
         self._extra_down_until: dict[str, float] = {}
         self._token_provider = token_provider
@@ -251,9 +257,10 @@ class GeminiMcpAgent:
             )
             session = await stack.enter_async_context(GeminiSafeClientSession(read, write))
             await session.initialize()
-            tools = list((await session.list_tools()).tools)
-            routes = _ToolRoutes(session)
-            routes.add(session, tools)
+            routes = _ToolRoutes(
+                session, reserved=brave.TOOL_NAMES if self._brave_api_key else frozenset()
+            )
+            tools = routes.add(session, list((await session.list_tools()).tools), self._mcp_url)
             for url in self._extra_mcp_urls:
                 if time.monotonic() < self._extra_down_until.get(url, 0.0):
                     continue
@@ -269,7 +276,9 @@ class GeminiMcpAgent:
 
             config = genai_types.GenerateContentConfig(
                 system_instruction=system_instruction,
-                tools=_function_tools(tools),
+                tools=_function_tools(
+                    tools, brave.TOOL_DECLARATIONS if self._brave_api_key else []
+                ),
                 # This agent runs the tool loop itself.
                 automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(
                     disable=True
@@ -443,6 +452,15 @@ class GeminiMcpAgent:
         Failures become an error result the model can read, except a refused
         sign-in on the main MCP server, which ends the turn (and starts reauth).
         """
+        if self._brave_api_key and tool_input.tool_name in brave.TOOL_NAMES:
+            started = time.monotonic()
+            response = await brave.async_call_tool(
+                self._brave_api_key, tool_input.tool_name, tool_input.tool_args
+            )
+            routes.builtin_timings.append(
+                (tool_input.tool_name, time.monotonic() - started, len(str(response)))
+            )
+            return _ToolOutcome(response)
         session = routes.session_for(tool_input.tool_name)
         if session is None:
             return _ToolOutcome({"error": f"Unknown tool: {tool_input.tool_name}"})
@@ -491,14 +509,20 @@ class GeminiMcpAgent:
 class _ToolRoutes:
     """Which MCP session offers each tool, for one turn.
 
-    The main server's tools come first; a tool name an extra server repeats is
-    left out (with a warning), since Gemini needs unique function names.
+    Built-in tools (`reserved`, e.g. Brave Search) come first, then the main
+    server's tools; a tool name a later server repeats is left out (with a
+    warning), since Gemini needs unique function names.
     """
 
-    def __init__(self, main: GeminiSafeClientSession) -> None:
+    def __init__(
+        self, main: GeminiSafeClientSession, reserved: frozenset[str] = frozenset()
+    ) -> None:
         self.main = main
+        self._reserved = reserved
         self._sessions: list[GeminiSafeClientSession] = []
         self._by_name: dict[str, GeminiSafeClientSession] = {}
+        # (name, seconds, chars) of each built-in tool call, for the turn stats.
+        self.builtin_timings: list[tuple[str, float, int]] = []
 
     def add(
         self, session: GeminiSafeClientSession, tools: list[Any], url: str | None = None
@@ -507,10 +531,10 @@ class _ToolRoutes:
         self._sessions.append(session)
         added = []
         for tool in tools:
-            if tool.name in self._by_name:
+            if tool.name in self._by_name or tool.name in self._reserved:
                 _LOGGER.warning(
-                    "MCP server %s offers tool %s, which another server already "
-                    "offers; leaving this one out",
+                    "MCP server %s offers tool %s, which a built-in tool or another "
+                    "server already offers; leaving this one out",
                     url,
                     tool.name,
                 )
@@ -523,7 +547,10 @@ class _ToolRoutes:
         return self._by_name.get(tool_name)
 
     def tool_timings(self) -> list[tuple[str, float, int]]:
-        return [timing for session in self._sessions for timing in session.tool_timings]
+        return [
+            *(timing for session in self._sessions for timing in session.tool_timings),
+            *self.builtin_timings,
+        ]
 
 
 async def _async_open_extra_server(
@@ -571,12 +598,17 @@ def _tool_input(call: genai_types.FunctionCall) -> llm.ToolInput:
     return tool_input
 
 
-def _function_tools(mcp_tools: list[Any]) -> list[genai_types.Tool] | None:
-    """Declare the MCP server's tools to Gemini as one function-calling tool."""
+def _function_tools(
+    mcp_tools: list[Any], builtin: list[dict[str, Any]] | None = None
+) -> list[genai_types.Tool] | None:
+    """Declare the MCP tools and any built-in functions as one function-calling tool."""
     declarations = [
-        declaration
-        for tool in _mcp_utils.mcp_to_gemini_tools(mcp_tools)
-        for declaration in tool.function_declarations or []
+        *(genai_types.FunctionDeclaration(**declaration) for declaration in builtin or []),
+        *(
+            declaration
+            for tool in _mcp_utils.mcp_to_gemini_tools(mcp_tools)
+            for declaration in tool.function_declarations or []
+        ),
     ]
     if not declarations:
         return None

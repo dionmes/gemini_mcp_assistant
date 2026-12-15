@@ -35,10 +35,11 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from . import oauth
+from . import brave, oauth
 from .const import (
     CONF_AUTH_IMPLEMENTATION,
     CONF_AUTHORIZE_URL,
+    CONF_BRAVE_API_KEY,
     CONF_CLIENT_ID,
     CONF_CLIENT_SECRET,
     CONF_EXTRA_MCP_URLS,
@@ -80,6 +81,13 @@ _UNSUITABLE_MODEL_MARKERS = (
     "robotics",
     "computer-use",
 )
+
+BRAVE_FIELDS = {
+    # Optional: enables the built-in Brave Search web and news search tools.
+    vol.Optional(CONF_BRAVE_API_KEY, default=""): TextSelector(
+        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+    ),
+}
 
 EXTRA_SERVER_FIELDS = {
     # Optional MCP servers used without a sign-in, e.g. Brave Search.
@@ -128,6 +136,7 @@ def _user_schema(models: list[SelectOptionDict]) -> vol.Schema:
             vol.Required(CONF_MCP_URL): TextSelector(
                 TextSelectorConfig(type=TextSelectorType.URL)
             ),
+            **BRAVE_FIELDS,
             **EXTRA_SERVER_FIELDS,
             **TUNING_FIELDS,
         }
@@ -137,7 +146,9 @@ def _user_schema(models: list[SelectOptionDict]) -> vol.Schema:
 def _reconfigure_schema(models: list[SelectOptionDict]) -> vol.Schema:
     # Changing the MCP server means a new sign-in, so reconfigure leaves it
     # alone; the extra servers need none, so they can change here.
-    return vol.Schema({**_gemini_fields(models), **EXTRA_SERVER_FIELDS, **TUNING_FIELDS})
+    return vol.Schema(
+        {**_gemini_fields(models), **BRAVE_FIELDS, **EXTRA_SERVER_FIELDS, **TUNING_FIELDS}
+    )
 
 
 def _clean_extra_urls(urls: Any, main_url: str | None) -> list[str]:
@@ -150,6 +161,22 @@ def _clean_extra_urls(urls: Any, main_url: str | None) -> list[str]:
         if url and url != main_url and url not in cleaned:
             cleaned.append(url)
     return cleaned
+
+
+async def _async_check_brave_key(data: dict[str, Any]) -> dict[str, str]:
+    """Clean the Brave Search API key and try it; return form errors if it fails."""
+    api_key = str(data.get(CONF_BRAVE_API_KEY) or "").strip()
+    data[CONF_BRAVE_API_KEY] = api_key
+    if not api_key:
+        return {}
+    try:
+        await brave.async_validate_api_key(api_key)
+    except brave.InvalidApiKey:
+        return {CONF_BRAVE_API_KEY: "brave_invalid_key"}
+    except brave.BraveSearchError as err:
+        _LOGGER.info("Could not check the Brave Search API key: %s", err)
+        return {CONF_BRAVE_API_KEY: "brave_cannot_connect"}
+    return {}
 
 
 async def _async_check_extra_servers(urls: list[str]) -> dict[str, str]:
@@ -275,7 +302,8 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             self._data[CONF_EXTRA_MCP_URLS] = _clean_extra_urls(
                 user_input.get(CONF_EXTRA_MCP_URLS), user_input[CONF_MCP_URL]
             )
-            errors = await _async_check_extra_servers(self._data[CONF_EXTRA_MCP_URLS])
+            errors = await _async_check_brave_key(self._data)
+            errors.update(await _async_check_extra_servers(self._data[CONF_EXTRA_MCP_URLS]))
         if user_input is not None and not errors:
             try:
                 challenge = await oauth.async_auth_challenge(user_input[CONF_MCP_URL])
@@ -425,7 +453,8 @@ class GeminiMcpAssistantConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             user_input[CONF_EXTRA_MCP_URLS] = _clean_extra_urls(
                 user_input.get(CONF_EXTRA_MCP_URLS), entry.data[CONF_MCP_URL]
             )
-            errors = await _async_check_extra_servers(user_input[CONF_EXTRA_MCP_URLS])
+            errors = await _async_check_brave_key(user_input)
+            errors.update(await _async_check_extra_servers(user_input[CONF_EXTRA_MCP_URLS]))
             if not errors:
                 return self.async_update_reload_and_abort(entry, data_updates=user_input)
 
