@@ -9,12 +9,14 @@
           "gemini_model": "Gemini model",
           "mcp_url": "MCP server URL",
           "max_tool_iterations": "Step limit per reply (2-50)",
-          "thinking_level": "Thinking level"
+          "thinking_level": "Thinking level",
+          "google_search": "Google Search"
         },
         "data_description": {
           "mcp_url": "For example https://home.example.com/api/mcp",
           "gemini_model": "Pick a model from the list, or type any Gemini model name. The list shows the models your API key can use once the key has been checked.",
-          "max_tool_iterations": "How many Gemini requests one reply may use. Each step can call tools; the last step has to answer, so 2 allows one round of tool calls."
+          "max_tool_iterations": "How many Gemini requests one reply may use. Each step can call tools; the last step has to answer, so 2 allows one round of tool calls.",
+          "google_search": "Let Gemini search the web with Google Search when a question needs current information. Needs a Gemini 3 or newer model. A paid Gemini API key includes 5,000 free searches a month across Gemini 3+ models; after that Google charges per search."
         }
       },
       "reauth_confirm": {
@@ -28,11 +30,13 @@
           "gemini_api_key": "Gemini API key",
           "gemini_model": "Gemini model",
           "max_tool_iterations": "Step limit per reply (2-50)",
-          "thinking_level": "Thinking level"
+          "thinking_level": "Thinking level",
+          "google_search": "Google Search"
         },
         "data_description": {
           "gemini_model": "Pick a model your API key can use, or type any Gemini model name.",
-          "max_tool_iterations": "How many Gemini requests one reply may use. Each step can call tools; the last step has to answer, so 2 allows one round of tool calls."
+          "max_tool_iterations": "How many Gemini requests one reply may use. Each step can call tools; the last step has to answer, so 2 allows one round of tool calls.",
+          "google_search": "Let Gemini search the web with Google Search when a question needs current information. Needs a Gemini 3 or newer model. A paid Gemini API key includes 5,000 free searches a month across Gemini 3+ models; after that Google charges per search."
         }
       }
     },

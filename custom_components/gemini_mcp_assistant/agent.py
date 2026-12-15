@@ -15,7 +15,9 @@ The agent runs its own tool loop, one "step" per Gemini request:
 Conversation history and task instructions come from the ChatLog that Home
 Assistant keeps per conversation_id. Tools come from an MCP session, normally
 Home Assistant's own MCP Server integration, so HA's exposed-entity settings
-still decide what is reachable. Tool calls are recorded in the ChatLog as
+still decide what is reachable. Optionally, Gemini's own Google Search tool
+is offered next to the MCP tools (Gemini 3+); Gemini runs those searches
+itself, server-side, within the same request. Tool calls are recorded in the ChatLog as
 "external" calls: this agent runs them over MCP, not HA's llm_api.
 """
 from __future__ import annotations
@@ -94,6 +96,9 @@ STEP_LIMIT_REPLY = (
     "or ask for less at once."
 )
 
+# Gemini's built-in Google Search, run by Gemini itself (server-side).
+GOOGLE_SEARCH_TOOL = genai_types.Tool(google_search=genai_types.GoogleSearch())
+
 _NO_FUNCTION_CALLING = genai_types.ToolConfig(
     function_calling_config=genai_types.FunctionCallingConfig(
         mode=genai_types.FunctionCallingConfigMode.NONE
@@ -146,6 +151,7 @@ class GeminiMcpAgent:
         thinking_level: str = THINKING_LEVEL_DEFAULT,
         on_unauthorized: Callable[[], Any] | None = None,
         context_provider: Callable[[], str | None] | None = None,
+        google_search: bool = False,
     ) -> None:
         self._client = genai.Client(api_key=api_key, http_options=GEMINI_HTTP_OPTIONS)
         self._model = model
@@ -160,6 +166,14 @@ class GeminiMcpAgent:
         # Images in function responses need Gemini 3+; 2.x gets them as
         # separate image parts next to the function responses.
         self._multimodal_function_responses = not _is_gemini_2(model)
+        # Google Search next to function calling needs Gemini 3+.
+        self._google_search = google_search and not _is_gemini_2(model)
+        if google_search and not self._google_search:
+            _LOGGER.warning(
+                "Google Search is turned on, but %s cannot combine it with the MCP "
+                "tools (that needs Gemini 3 or newer); continuing without it",
+                model,
+            )
 
     async def async_generate(
         self,
@@ -311,9 +325,12 @@ class GeminiMcpAgent:
                 if candidate.content is None or not candidate.content.parts:
                     continue
                 for part in candidate.content.parts:
-                    # Keep every part as sent, thought signatures included:
-                    # Gemini 3 needs them back with the function calls.
+                    # Keep every part as sent, thought signatures and Google
+                    # Search calls/results included: Gemini 3 needs them back.
                     parts.append(part)
+                    if part.tool_call is not None:
+                        # A search Gemini ran itself; only logged.
+                        step.tool_calls.append(_server_tool_name(part.tool_call))
                     if part.text and not part.thought:
                         if step.first_text_seconds is None:
                             step.first_text_seconds = time.monotonic() - request_started
@@ -387,21 +404,30 @@ class GeminiMcpAgent:
     ) -> AsyncIterator[genai_types.GenerateContentResponse]:
         """Stream one Gemini request, stepping up the thinking level if rejected.
 
-        The request is only sent when the stream is first read, so a rejected
-        thinking level shows up on the first chunk, before anything was yielded.
+        Adds Google Search to the request when it is on. The request is only
+        sent when the stream is first read, so a rejected thinking level (or a
+        rejected Google Search tool) shows up on the first chunk, before
+        anything was yielded.
         """
         while True:
+            update: dict[str, Any] = {"thinking_config": self._thinking_config}
+            if self._google_search:
+                update["tools"] = [*(config.tools or []), GOOGLE_SEARCH_TOOL]
+                # Needed to mix Gemini's own tools with function calling.
+                update["tool_config"] = (
+                    config.tool_config or genai_types.ToolConfig()
+                ).model_copy(update={"include_server_side_tool_invocations": True})
             stream = await self._client.aio.models.generate_content_stream(
                 model=self._model,
                 contents=contents,
-                config=config.model_copy(update={"thinking_config": self._thinking_config}),
+                config=config.model_copy(update=update),
             )
             try:
                 first = await anext(stream)
             except StopAsyncIteration:
                 return
             except genai_errors.ClientError as err:
-                if self._raise_thinking_level(err):
+                if self._raise_thinking_level(err) or self._drop_google_search(err):
                     continue
                 raise
             yield first
@@ -431,6 +457,27 @@ class GeminiMcpAgent:
             return _ToolOutcome({"error": f"{type(err).__name__}: {err}"})
         return _convert_tool_result(result)
 
+    def _drop_google_search(self, err: genai_errors.ClientError) -> bool:
+        """Turn Google Search off if `err` looks like Gemini refusing it.
+
+        Some models or API keys cannot use Google Search, or not together with
+        function calling. Rather than failing every reply, continue without it
+        (until the entry is reloaded) and say so in the log.
+        """
+        if not self._google_search or err.code != 400:
+            return False
+        message = (err.message or "").lower()
+        if not any(word in message for word in ("search", "tool", "grounding")):
+            return False
+        _LOGGER.warning(
+            "Gemini refused Google Search with %s (%s); continuing without it "
+            "until the integration is reloaded",
+            self._model,
+            err.message,
+        )
+        self._google_search = False
+        return True
+
     def _raise_thinking_level(self, err: genai_errors.ClientError) -> bool:
         """Step up to the next thinking level if `err` rejected the current one.
 
@@ -457,6 +504,13 @@ class GeminiMcpAgent:
         self._thinking_level = new_level
         self._thinking_config = _thinking_config(self._model, new_level)
         return True
+
+
+def _server_tool_name(tool_call: genai_types.ToolCall) -> str:
+    """A readable name for a tool Gemini ran itself, for the logs."""
+    tool_type = tool_call.tool_type
+    name = getattr(tool_type, "value", tool_type) or tool_call.tool_name or "server_tool"
+    return str(name).lower()
 
 
 def _tool_input(call: genai_types.FunctionCall) -> llm.ToolInput:

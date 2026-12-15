@@ -8,8 +8,8 @@ A Home Assistant custom integration that uses **Google Gemini** as the language 
 It does not use Home Assistant's built-in LLM API (`llm_api`) for tools. Every tool the model sees comes from the MCP server you point it at. Usually that is Home Assistant's own **MCP Server** integration, so the set of exposed entities is still controlled in Home Assistant, but the tools reach Gemini over MCP.
 
 - Domain: `gemini_mcp_assistant`
-- Version: `0.8.1`
-- Requirements: `google-genai>=1.51.0`, `mcp>=2.3.0`, `httpx2>=2.10.0`
+- Version: `0.9.0`
+- Requirements: `google-genai>=1.68.0`, `mcp>=2.3.0`, `httpx2>=2.10.0`
 - Integration type: `service`, IoT class `cloud_polling`
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is put together.
@@ -19,6 +19,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is put togethe
 - **Its own agent loop.** The MCP server's tools are declared to Gemini as functions. Each step is one Gemini request: when the model asks for tools, the integration calls them on the MCP session (several at once when the model asks for several), sends the results back, and repeats until the model answers.
 - **Streams the reply as it happens.** Text, tool calls and tool results go into Home Assistant's chat log as they arrive (the same `ChatLog` streaming the built-in Google Gemini integration uses), so Assist shows progress during a turn and a voice pipeline can start speaking before the turn is done.
 - **Any streamable-HTTP MCP server.** Works with or without authentication.
+- **Web search with Google Search (optional).** Turn on **Google Search** and Gemini can search the web itself when a question needs current information, next to the MCP tools in the same request. Gemini runs these searches server-side, so there is nothing else to set up. Needs a Gemini 3 or newer model.
 - **OAuth sign-in done for you.** When the MCP server answers `401`, the setup flow follows the MCP authorization spec: protected resource metadata (RFC 9728), authorization server discovery (RFC 8414 / OpenID Connect), dynamic client registration (RFC 7591), and authorization code + PKCE. Tokens are refreshed automatically and Home Assistant asks you to sign in again if they are revoked.
 - **Thinking level control.** `default`, `minimal`, `low`, `medium`, `high`. Mapped to `thinking_level` on Gemini 3+ and to a token `thinking_budget` on Gemini 2.x. If a model rejects a level, the integration steps up to the next one and remembers it.
 - **Images from tools reach the model.** When an MCP tool returns an image (for example a camera snapshot), Gemini gets the image itself, not just a note that there was one: inside the function response on Gemini 3+, and as an image part next to it on Gemini 2.x. The chat log records only the text, with a placeholder per image.
@@ -69,6 +70,7 @@ Go to **Settings > Devices & services > Add integration > Gemini MCP Assistant**
 | MCP server URL | yes | | Streamable-HTTP endpoint, for example `https://home.example.com/api/mcp`. |
 | Step limit per reply | no | `10` | 2 to 50. How many Gemini requests one reply may use. Each step can call tools; the last allowed step has to answer, so 2 allows one round of tool calls. Entries from before 0.8.0 keep their value, moved into the 2-50 range. |
 | Thinking level | no | `default` | `default` sends no thinking config and leaves it to the model. |
+| Google Search | no | off | Lets Gemini search the web with Google Search. See [Web search](#web-search). |
 
 What happens when you submit:
 
@@ -80,7 +82,16 @@ The OAuth redirect uses Home Assistant's standard redirect address (`async_get_r
 
 ### Reconfigure
 
-**Reconfigure** on the entry lets you change the API key, model, step limit and thinking level. The MCP server URL cannot be changed there, because a new server means a new sign-in. Remove the entry and add it again instead.
+**Reconfigure** on the entry lets you change the API key, model, step limit, thinking level and Google Search. The MCP server URL cannot be changed there, because a new server means a new sign-in. Remove the entry and add it again instead.
+
+### Web search
+
+With **Google Search** on, Gemini's built-in [Grounding with Google Search](https://ai.google.dev/gemini-api/docs/google-search) tool is offered next to the MCP tools, so a question like "will it rain in Utrecht tomorrow?" or "who won the match last night?" can be answered from the web. Gemini decides when to search and runs the search itself; the integration only passes the search steps back to Gemini within the turn.
+
+- **Models:** combining Google Search with function calling needs Gemini 3 or newer (a Preview feature at the time of writing). On a Gemini 2.x model the setting is ignored, with a warning in the log.
+- **Cost:** on a paid Gemini API key, Google includes 5,000 search requests a month free, shared across Gemini 3+ models, and charges per 1,000 after that (see [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)). Free-tier keys may not get Google Search on most models.
+- **If Gemini refuses it** (for example for the key or model), the integration logs a warning and carries on without Google Search until the entry is reloaded, so replies keep working.
+- Searches are not recorded as tool calls in Home Assistant's chat log; they show up in the step log at debug level as `google_search_web`.
 
 ### Re-authentication
 

@@ -7,6 +7,9 @@ CONF_GEMINI_MODEL = "gemini_model"
 CONF_MCP_URL = "mcp_url"
 CONF_MAX_TOOL_ITERATIONS = "max_tool_iterations"
 CONF_THINKING_LEVEL = "thinking_level"
+# Offer Gemini's built-in Google Search next to the MCP tools (Gemini 3+).
+CONF_GOOGLE_SEARCH = "google_search"
+DEFAULT_GOOGLE_SEARCH = False
 
 # MCP sign-in (OAuth), written by the config flow from the server's discovery
 # metadata and its dynamic client registration. "auth_implementation" and
