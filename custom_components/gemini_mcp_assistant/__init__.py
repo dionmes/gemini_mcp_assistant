@@ -18,6 +18,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from .agent import GeminiMcpAgent, TokenProvider, clamp_max_steps
 from .const import (
     CONF_AUTH_IMPLEMENTATION,
+    CONF_EXTRA_MCP_URLS,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
     CONF_MAX_TOOL_ITERATIONS,
@@ -72,6 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             api_key=entry.data[CONF_GEMINI_API_KEY],
             model=entry.data.get(CONF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL),
             mcp_url=entry.data[CONF_MCP_URL],
+            extra_mcp_urls=entry.data.get(CONF_EXTRA_MCP_URLS, []),
             token_provider=token_provider,
             on_unauthorized=partial(entry.async_start_reauth, hass),
             context_provider=partial(async_entity_overview, hass),
